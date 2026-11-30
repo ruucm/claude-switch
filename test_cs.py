@@ -1318,6 +1318,39 @@ print('Login successful.')
             outputs.append(p.stdout + p.stderr)
             check(p.returncode == 1 and 'was not found' in p.stderr, 'missing security tool → message')
 
+    print('S34 cs rm — the login in use is refused · asks first (no terminal → needs -y) · moves the file to removed/ · unknown name')
+    acc_dir = os.path.join(home, '.claude-accounts', 'accounts')
+    rm_dir = os.path.join(home, '.claude-accounts', 'removed')
+    p = run('dean')
+    check(p.returncode == 0 and live(home)['refreshToken'] == rt_dean(), 'on dean')
+    p = run('rm', 'dean')
+    check(p.returncode == 1 and 'login in use right now' in p.stderr and 'cs rm dean' in p.stderr
+          and os.path.exists(os.path.join(acc_dir, C + '.json')), 'cs rm dean (in use) → refused · file stays')
+    p = run('rm')
+    check(p.returncode == 1 and 'usage: cs rm' in p.stderr, 'cs rm alone → usage')
+    p = run('rm', 'nobody')
+    check(p.returncode == 1 and 'no account matches' in p.stderr, 'unknown name → message')
+    p = run('rm', 'joe')
+    check(p.returncode == 1 and 'cs rm -y joe' in p.stderr and os.path.exists(os.path.join(acc_dir, B + '.json')),
+          'no terminal, no -y → nothing removed · tells how')
+    dup = os.path.join(acc_dir, B + '--old.json')
+    old = vault(home, B)
+    old['savedAt'] = 1
+    json.dump(old, open(dup, 'w'))  # an older duplicate of joe must go too, or it would bring joe back
+    p = run('rm', '-y', 'joe')
+    print(p.stdout)
+    moved = sorted(os.listdir(rm_dir)) if os.path.isdir(rm_dir) else []
+    check(p.returncode == 0 and 'removed joe' in p.stdout and not vault_files(home, B) and len(moved) == 2
+          and all(f.startswith(B) for f in moved), f'cs rm -y joe → both joe files moved to removed/ ({moved})')
+    check(oct(os.stat(rm_dir).st_mode & 0o777) == '0o700', 'removed/ is 0700')
+    p = run('ls')
+    check(p.returncode == 0 and table_rows(p.stdout) and not any(' joe ' in ln for ln in p.stdout.split('\n')),
+          'cs ls → joe gone')
+    check(live(home)['refreshToken'] == rt_dean(), 'login in use untouched')
+    os.replace(os.path.join(rm_dir, next(f for f in moved if '--old' not in f)), os.path.join(acc_dir, B + '.json'))
+    p = run('ls')
+    check(any(' joe ' in ln for ln in p.stdout.split('\n')), 'moving the file back restores joe')
+
     print('S33 no token ever appears in the output')
     blob = '\n'.join(outputs)
     check(not any(t in blob for t in S.issued), '0 token strings')

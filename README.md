@@ -79,6 +79,7 @@ cs                live screen (outside a terminal: prints the table once)
 cs ls             print the table once
 cs 2 · cs joe     switch to that account (numbers follow the table order; names are stable)
 cs add [email]    log a new account in and store it
+cs rm <n|name>    remove a stored account (asks first; -y skips; the file moves to ~/.claude-accounts/removed/)
 cs auto [on|off]  show / enable / disable auto-switch
 cs keep           live screen inside tmux session "cs" (run again to re-attach)
 cs help
