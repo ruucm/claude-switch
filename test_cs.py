@@ -1351,6 +1351,58 @@ print('Login successful.')
     p = run('ls')
     check(any(' joe ' in ln for ln in p.stdout.split('\n')), 'moving the file back restores joe')
 
+    print('S35 cs rm alone in a terminal — arrow-key picker · the account in use cannot be chosen · q cancels · Enter → y/N → removed')
+
+    def picker_rows(f):  # → [(cursor?, number, label, in use?)]
+        return [(m.group(1) == '❯', int(m.group(2)), m.group(3), 'in use' in ln)
+                for ln in f.split('\n') for m in [re.match(r'^([❯ ]) +(\d+)  (\S+)', ln)] if m]
+
+    def cursor_label(f):
+        return next((r[2] for r in picker_rows(f) if r[0]), None)
+
+    t = Tui(tenv, args=('rm',))
+    tuis.append(t)
+    f = t.wait(lambda f: 'Remove which account?' in f and picker_rows(f)) or ''
+    print(f)
+    rows = picker_rows(f)
+    check(len(rows) == 4 and any(r[2] == 'dean' and r[3] for r in rows), f'picker lists 4 accounts · dean marked in use ({rows})')
+    check(cursor_label(f) not in (None, 'dean'), f'cursor starts on an account that is not in use ({cursor_label(f)})')
+    seen = {cursor_label(f)}
+    for _ in range(4):
+        t.send('\x1b[B')
+        f = t.wait(lambda f2: picker_rows(f2), 5) or ''
+        t.idle(0.3)
+        f = t.frame()
+        seen.add(cursor_label(f))
+    check('dean' not in seen and len(seen) == 3, f'↓ skips the account in use ({sorted(seen)})')
+    dean_n = next(r[1] for r in picker_rows(f) if r[2] == 'dean')
+    t.send(str(dean_n))
+    t.idle(0.3)
+    t.send('\r')
+    f = t.wait(lambda f: 'is in use — switch to another account first' in f, 5) or ''
+    check(bool(f), 'digit onto dean + Enter → in use message · stays in the picker')
+    t.send('q')
+    rc, raw = t.finish()
+    check(rc == 0 and 'nothing removed' in strip_ansi(raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw)
+          and vault_files(home, B), 'q → nothing removed · joe still stored')
+    t = Tui(tenv, args=('rm',))
+    tuis.append(t)
+    f = t.wait(lambda f: picker_rows(f)) or ''
+    joe_n = next(r[1] for r in picker_rows(f) if r[2] == 'joe')
+    t.send(str(joe_n))
+    f = t.wait(lambda f: cursor_label(f) == 'joe', 5) or ''
+    check(bool(f), 'digit → cursor on joe')
+    t.send('\r')
+    deadline = time.time() + 10
+    while time.time() < deadline and b'(y/N)' not in t.raw:
+        t.pump(0.1)
+    check(b'Remove joe (first.joe@example.com' in t.raw, 'Enter → asks Remove joe … (y/N)')
+    t.send('y\r')
+    rc, raw = t.finish()
+    text = strip_ansi(raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw)
+    check(rc == 0 and 'removed joe' in text and not vault_files(home, B), 'y → joe removed')
+    check(live(home)['refreshToken'] == rt_dean(), 'login in use untouched')
+
     print('S33 no token ever appears in the output')
     blob = '\n'.join(outputs)
     check(not any(t in blob for t in S.issued), '0 token strings')

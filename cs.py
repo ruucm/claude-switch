@@ -15,7 +15,8 @@ seat, both are kept separately — they show up as e.g. jay and jay-team.
                   and therefore change after a reset.
   cs <n|name>     Switch to that account
   cs add [email]  Log a new account in (claude auth login) and store it
-  cs rm <n|name>  Remove a stored account (asks first; -y skips) — moved to ~/.claude-accounts/removed/
+  cs rm [n|name]  Remove a stored account (alone: pick it with the arrow keys; asks first, -y skips) — moved to
+                  ~/.claude-accounts/removed/
   cs ls           Print the table once
   cs auto [on|off] Show, enable or disable auto-switch (same as pressing a on the live screen — it only runs
                   while a live screen is open)
@@ -1285,24 +1286,10 @@ def add(email_hint=None):
     return 0
 
 
-def remove(args):
-    """cs rm [-y] <n|name> — move an account's vault file(s) to ~/.claude-accounts/removed/ (recoverable).
-    The login in use cannot be removed: cs stores the current login on every run, so it would come straight back."""
-    yes = any(a in ('-y', '--yes') for a in args)
-    words = [a for a in args if a not in ('-y', '--yes')]
-    if not words:
-        raise CsError('usage: cs rm <n|name> (e.g. cs rm 3 · cs rm joe) · add -y to skip the question')
-    entries, _, live, _ = prepare()
-    target = pick(entries, ' '.join(words))
-    labs = labels_for(entries)
-    tk = ekey(target)
-    name = labs[tk]
-    if tk == live:
-        others = [labs[ekey(e)] for e in entries if ekey(e) != tk]
-        hint = f' — switch to another account first (e.g. cs {others[0]}), then cs rm {name}' if others else ''
-        raise CsError(f'{name} is the login in use right now and cannot be removed{hint}')
+def account_files(key):
+    """Every vault file of one account (an older duplicate would bring a removed account back)."""
     paths = []
-    for fn in sorted(os.listdir(ACCOUNTS_DIR)):  # every file of this account (an older duplicate would bring it back)
+    for fn in sorted(os.listdir(ACCOUNTS_DIR)):
         if not fn.endswith('.json') or fn.startswith('.'):
             continue
         path = os.path.join(ACCOUNTS_DIR, fn)
@@ -1311,9 +1298,109 @@ def remove(args):
                 e = json.load(f)
         except (OSError, ValueError):
             continue
-        if isinstance(e, dict) and e.get('email') and ekey(e) == tk:
+        if isinstance(e, dict) and e.get('email') and isinstance(e.get('claudeAiOauth'), dict) and ekey(e) == key:
             paths.append(path)
-    desc = f'{name} ({target["email"]} · {plan_name(target)}' + (f' · {org_name(target)}' if plan_kind(target) else '') + ')'
+    return paths
+
+
+def account_desc(e, labs):
+    return f'{labs[ekey(e)]} ({e["email"]} · {plan_name(e)}' + (f' · {org_name(e)}' if plan_kind(e) else '') + ')'
+
+
+def pick_screen(entries, live_key, title):
+    """Arrow-key picker in the terminal → the chosen account key, or None (q · Esc · Ctrl-C).
+    The account in use is shown but cannot be chosen."""
+    labs = labels_for(entries)
+    keys = [ekey(e) for e in entries]
+    choosable = [k for k in keys if k != live_key]
+    if not choosable:
+        return None
+    cur = choosable[0]
+    note = ''
+    fd_in, fd_out = sys.stdin.fileno(), sys.stdout.fileno()
+    scr = Screen(fd_in, fd_out)
+    name_w = max(dwidth(labs[k]) for k in keys)
+    mail_w = max(dwidth(e['email']) for e in entries)
+    try:
+        scr.enter()
+        while True:
+            out = [c(title, '1'), c('↑↓ (or digits) select · Enter choose · q / Esc cancel', '2'), '']
+            for i, e in enumerate(entries, 1):
+                k = ekey(e)
+                line = f'{"❯" if k == cur else " "} {i:>2}  {pad(labs[k], name_w)}  {pad(e["email"], mail_w)}  {plan_name(e)}'
+                if k == live_key:
+                    line = c(line + '  ▶ in use (cannot be removed)', '2')
+                elif k == cur:
+                    line = c(line, '7')
+                out.append(line)
+            out += ['', note]
+            scr.write('\033[H' + '\033[K\r\n'.join(out) + '\033[K\033[J')
+            try:
+                data = os.read(fd_in, 1024).decode('utf-8', 'replace')
+            except InterruptedError:
+                continue
+            if not data:
+                return None
+            if data == '\x03':
+                raise KeyboardInterrupt
+            for key in parse_keys(data):
+                note = ''
+                if key == 'quit':
+                    return None
+                if key == 'enter':
+                    if cur == live_key:
+                        note = c(f'{labs[cur]} is in use — switch to another account first', '33')
+                        continue
+                    return cur
+                i = keys.index(cur)
+                if isinstance(key, tuple):
+                    if key[1] <= len(keys):
+                        cur = keys[key[1] - 1]
+                    continue
+                step = {'up': -1, 'down': 1}.get(key)
+                if step:
+                    j = i + step
+                    while 0 <= j < len(keys) and keys[j] == live_key:
+                        j += step
+                    if 0 <= j < len(keys):
+                        cur = keys[j]
+                elif key in ('home', 'end'):
+                    cur = choosable[0] if key == 'home' else choosable[-1]
+    finally:
+        scr.leave()
+
+
+def remove(args):
+    """cs rm [-y] [n|name] — move an account's vault file(s) to ~/.claude-accounts/removed/ (recoverable).
+    Without a name in a terminal: pick the account with the arrow keys.
+    The login in use cannot be removed: cs stores the current login on every run, so it would come straight back."""
+    yes = any(a in ('-y', '--yes') for a in args)
+    words = [a for a in args if a not in ('-y', '--yes')]
+    if not words and not interactive():
+        raise CsError('usage: cs rm <n|name> (e.g. cs rm 3 · cs rm joe) · add -y to skip the question '
+                      '· in a terminal, cs rm alone lets you pick with the arrow keys')
+    with vault_lock():
+        entries, _, live, _ = prepare()
+        if words:
+            target = pick(entries, ' '.join(words))
+        else:
+            if len(entries) < 2:
+                raise CsError('only the account in use is stored — there is nothing to remove')
+            target = None
+    if target is None:  # picker runs without the vault lock, so a live cs screen keeps working meanwhile
+        k = pick_screen(entries, live, 'Remove which account? (the file moves to ~/.claude-accounts/removed/)')
+        if k is None:
+            print('nothing removed.')
+            return 0
+        target = find_entry(entries, k)
+    labs = labels_for(entries)
+    tk = ekey(target)
+    name = labs[tk]
+    if tk == live:
+        others = [labs[ekey(e)] for e in entries if ekey(e) != tk]
+        hint = f' — switch to another account first (e.g. cs {others[0]}), then cs rm {name}' if others else ''
+        raise CsError(f'{name} is the login in use right now and cannot be removed{hint}')
+    desc = account_desc(target, labs)
     if not yes:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise CsError(f'cs rm asks before removing — run cs rm -y {name} to remove {desc} without asking')
@@ -1324,18 +1411,26 @@ def remove(args):
         if ans not in ('y', 'yes'):
             print('nothing removed.')
             return 0
-    os.makedirs(REMOVED_DIR, mode=0o700, exist_ok=True)
-    stamp = local_dt().strftime('%Y%m%d-%H%M%S')
-    moved = []
-    for path in paths:
-        base = os.path.basename(path)[:-5]
-        dest = os.path.join(REMOVED_DIR, f'{base}--removed-{stamp}.json')
-        n = 2
-        while os.path.exists(dest):
-            dest = os.path.join(REMOVED_DIR, f'{base}--removed-{stamp}-{n}.json')
-            n += 1
-        os.replace(path, dest)
-        moved.append(dest)
+    with vault_lock():
+        _, _, oauth, acct, _ = read_live()  # re-check: the login may have moved onto this account meanwhile
+        now_live, _, _ = identify(oauth, acct, load_entries())
+        if now_live == tk:
+            raise CsError(f'{name} became the login in use meanwhile — nothing removed')
+        paths = account_files(tk)
+        if not paths:
+            raise CsError(f'{name} is no longer in the vault — nothing removed')
+        os.makedirs(REMOVED_DIR, mode=0o700, exist_ok=True)
+        stamp = local_dt().strftime('%Y%m%d-%H%M%S')
+        moved = []
+        for path in paths:
+            base = os.path.basename(path)[:-5]
+            dest = os.path.join(REMOVED_DIR, f'{base}--removed-{stamp}.json')
+            n = 2
+            while os.path.exists(dest):
+                dest = os.path.join(REMOVED_DIR, f'{base}--removed-{stamp}-{n}.json')
+                n += 1
+            os.replace(path, dest)
+            moved.append(dest)
     print(c(f'✓ removed {desc}', '1;32'))
     for dest in moved:
         print(c(f'  moved to {dest}', '2'))
@@ -2230,7 +2325,7 @@ HELP = f"""cs — Claude subscription accounts: remaining usage + switching (the
   cs <n|name>     switch to that account (e.g. cs 2 · cs joe · cs jay-team)
                   numbers follow the table order and change after a reset — use the name when you have not just seen the table
   cs add [email]  log a new account in and store it — use this instead of /login so the current account is not lost
-  cs rm <n|name>  remove a stored account (asks first · -y skips) — the file moves to ~/.claude-accounts/removed/
+  cs rm [n|name]  remove a stored account — alone: pick it with ↑↓ · asks first (-y skips) · the file moves to ~/.claude-accounts/removed/
   cs auto [on|off] show, enable or disable auto-switch (same as a on the live screen)
   cs keep         run the live screen inside tmux — survives closed windows and dropped SSH sessions (run again to re-attach)
   cs help         this help
@@ -2266,13 +2361,13 @@ def main(argv):
         return 0
     if args and args[0] == 'keep':
         return keep()
+    if args and args[0] in ('rm', 'remove', 'del', 'delete'):
+        return remove(args[1:])  # takes the vault lock itself (not while the picker waits for keys)
     if not args and interactive():
         return watch()  # the worker takes the vault lock per job only
     with vault_lock():
         if args and args[0] in ('add', 'login'):
             return add(args[1] if len(args) > 1 else None)
-        if args and args[0] in ('rm', 'remove', 'del', 'delete'):
-            return remove(args[1:])
         if args and args[0] in ('ls', 'list') and len(args) == 1:
             entries, _, _, _ = status(show=True)
             if len(entries) < 2:
