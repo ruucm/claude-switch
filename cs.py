@@ -7,6 +7,8 @@ that login per account in ~/.claude-accounts/, shows how much of each account's 
 swaps the stored login to switch accounts.
 An account is an email + organization. If the same email has a personal subscription and a Team/Enterprise
 seat, both are kept separately — they show up as e.g. jay and jay-team.
+When OpenClaw runs on this machine, the table also shows the ChatGPT/Codex subscription its agents use (shown only — see
+"codex row" below).
 
   cs              In a terminal: a live screen that keeps refreshing usage (current account every minute,
                   the others every 5 minutes); ↑↓ to pick, Enter to switch. Outside a terminal: print the
@@ -136,6 +138,10 @@ AUTO_COOLDOWN = _env_s('CS_AUTO_COOLDOWN', 30, 1)  # seconds before auto-switch 
 SETTINGS_PATH = os.path.join(VAULT_DIR, 'settings.json')  # {"autoSwitch": true}
 AUTO_LOCK_PATH = os.path.join(VAULT_DIR, 'auto.lock')      # only the live screen holding this lock switches
 AUTO_LOG_PATH = os.path.join(VAULT_DIR, 'auto-switch.log')
+
+CODEX_PATH = os.path.join(VAULT_DIR, 'codex.json')  # the last Codex usage seen — percentages and reset times, no tokens
+CODEX_WAIT = _env_s('CS_OPENCLAW_WAIT', 6, 0.1)     # cs ls: seconds to wait for OpenClaw before showing the last value instead
+CODEX_WAIT_LIVE = max(CODEX_WAIT, 15.0)             # live screen: asked in the background, so it may take longer
 
 # Same lock paths as the Claude CLI (lri · saveConfigWithLock · the secure-storage write lock)
 REFRESH_LOCK = os.path.join(CLAUDE_DIR, '.oauth_refresh.lock')
@@ -733,6 +739,183 @@ def fetch_status(e, live_key, live_oauth, may_refresh):
     return {'error': 'fetch failed'}
 
 
+# ── codex row (through OpenClaw) ──────────────────────────────────────
+# OpenClaw (https://github.com/openclaw/openclaw) runs agents on a ChatGPT/Codex subscription as well. It keeps that login in its
+# own store, so swapping ~/.codex/auth.json would not move its agents, and it already reads the subscription's limits. cs therefore
+# asks the running gateway for them instead of handling another set of tokens, and only shows the answer: no number, no switching,
+# no part in auto-switch. Nothing is shown when openclaw is not installed or has no ChatGPT login. CS_OPENCLAW_BIN=off hides the row.
+
+CODEX = 'codex'  # row label and key
+# chatgpt_plan_type → the name Codex itself shows (codex-rs/tui/src/subscription.rs, 0.178)
+CODEX_PLANS = {'free': 'Free', 'go': 'Go', 'plus': 'Plus', 'prolite': 'Pro 100', 'pro': 'Pro 200', 'promax': 'Pro 500',
+               'team': 'Business', 'self_serve_business_usage_based': 'Business', 'self_serve_business_prolite': 'Business Premium',
+               'business': 'Enterprise', 'enterprise': 'Enterprise', 'ent26': 'Enterprise', 'enterprise_cbp_usage_based': 'Enterprise',
+               'enterprise_cbp_automation': 'Enterprise', 'edu': 'Edu', 'edu_plus': 'Edu Plus', 'edu_pro': 'Edu Pro'}
+
+
+def openclaw_bin():
+    """The openclaw command: $CS_OPENCLAW_BIN, else the one on PATH, else the installer's. '' when there is none or it is turned off."""
+    exe = os.environ.get('CS_OPENCLAW_BIN')
+    if exe is not None:
+        exe = os.path.expanduser(exe.strip())
+        return '' if exe.lower() in ('', 'off', 'no', 'false', '0') else exe
+    own = os.path.join(HOME, '.openclaw', 'bin', 'openclaw')
+    return shutil.which('openclaw') or (own if os.access(own, os.X_OK) else '')
+
+
+def is_number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def codex_windows(windows):
+    """OpenClaw's usage windows → the shape the table uses for Claude accounts. Labels are hours ('5h' · '168h') or 'Week' / 'Day';
+    a window that is neither 5-hour nor weekly goes to 'other' as [label, % used, reset]."""
+    s = {'session': None, 'weekly': None, 'scoped': [], 'extra': False, 'other': []}
+    for w in windows:
+        label, pct, at = str(w.get('label') or '?'), w.get('usedPercent'), w.get('resetAt')
+        if not is_number(pct):
+            continue
+        reset = datetime.datetime.fromtimestamp(at / 1000, datetime.timezone.utc).isoformat() if is_number(at) and at > 0 else None
+        field = {'5h': 'session', '168h': 'weekly', 'Week': 'weekly'}.get(label)
+        if field and s[field] is None:
+            s[field] = [pct, reset]
+        else:
+            s['other'].append([label, pct, reset])
+    return s
+
+
+def codex_reply(d):
+    """models.authStatus reply → {'snap': …} usage known · {'note': text} signed in but no usage · {'none': True} no ChatGPT login."""
+    if d.get('unavailable'):
+        raise CsError('OpenClaw is not ready yet')
+    p = next((p for p in d.get('providers') or [] if p.get('provider') == 'openai'), {})
+    order = p.get('profileOrder')
+    logins = [x for x in p.get('profiles') or [] if x.get('type') in ('oauth', 'token')
+              and (not isinstance(order, list) or x.get('profileId') in order)]
+    if not logins:
+        return {'none': True}
+    good = [x for x in logins if x.get('status') not in ('expired', 'missing')]
+    u = p.get('usage') or {}
+    s = codex_windows(u.get('windows') or [])
+    balance = next((b['amount'] for b in u.get('billing') or []
+                    if b.get('type') == 'balance' and b.get('unit') == 'credits' and is_number(b.get('amount'))), None)
+    if not (s['session'] or s['weekly'] or s['other'] or balance):
+        return {'note': 'OpenClaw reports no usage for this login' if good else 'login expired — sign in again in OpenClaw'}
+    # Which account was measured? Named only when that is certain — with several logins OpenClaw measures the one it would use next.
+    who = u.get('accountEmail') or u.get('authProfileId') or (good[0].get('profileId') if len(good) == 1 else '') or ''
+    plan = str(u.get('plan') or '')
+    return {'snap': {'account': who[len('openai:'):] if who.startswith('openai:') else who, 'logins': len(good),
+                     'plan': CODEX_PLANS.get(plan.lower()) or plan.replace('_', ' ') or '-',
+                     'usage': s, 'credits': balance, 'at': now_ms()}}
+
+
+class CodexFetch(threading.Thread):
+    """One question to OpenClaw, in the background: openclaw gateway call models.authStatus. No vault lock is involved, and a slow or
+    stopped gateway never holds up the Claude side. `result` is set when it is done; stop() ends the openclaw process if cs goes first."""
+
+    def __init__(self, wait_s, wake=None):
+        super().__init__(name='cs-codex', daemon=True)
+        self.exe, self.wait_s, self.wake = openclaw_bin(), wait_s, wake
+        self.proc, self.stopped, self.result = None, False, None
+        self.start()
+
+    def run(self):
+        try:
+            out = codex_reply(self.ask())
+        except CsError as err:
+            out = {'error': str(err)}
+        except Exception as err:  # an unexpected reply must not take the table down
+            out = {'error': f'unexpected answer from OpenClaw ({type(err).__name__})'}
+        self.result = out
+        if self.wake and not self.stopped:
+            self.wake()
+
+    def ask(self):
+        """refreshUsage → numbers at most a minute old (the gateway keeps them that long). It looks up the logins stored in OpenClaw
+        only, so this does not add to the rate-limited Claude usage lookups (the gateway's usage.status would)."""
+        cmd = [self.exe, 'gateway', 'call', 'models.authStatus', '--json', '--timeout', str(int(self.wait_s * 1000)),
+               '--params', '{"refreshUsage":true}']
+        try:  # its own session, away from the terminal: Ctrl-C and a closed window are handled by stop()
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                         start_new_session=True)
+        except OSError as err:
+            raise CsError(f'openclaw did not start ({err.strerror or type(err).__name__})') from None
+        if self.stopped:
+            self.kill()
+        try:
+            out, _ = self.proc.communicate(timeout=self.wait_s + 5)  # its own timeout starts after it has loaded
+        except subprocess.TimeoutExpired:
+            self.kill()
+            self.proc.communicate()
+            raise CsError('OpenClaw did not answer') from None
+        text = out.decode('utf-8', 'replace')
+        try:
+            d = json.JSONDecoder().raw_decode(text[text.index('{'):])[0]
+        except ValueError:
+            raise CsError('no usable answer from OpenClaw') from None
+        if d.get('ok') is False:
+            err = d.get('error') or {}
+            raise CsError('OpenClaw gateway not reachable' if err.get('type') == 'gateway_transport_error'
+                          else 'OpenClaw: ' + clip(str(err.get('message') or 'request failed'), 60))
+        return d
+
+    def kill(self):
+        with contextlib.suppress(OSError):
+            os.killpg(self.proc.pid, signal.SIGKILL)
+
+    def stop(self):
+        self.stopped = True
+        if self.proc is not None and self.result is None:
+            self.kill()
+
+
+def load_codex():
+    try:
+        with open(CODEX_PATH, encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) and isinstance(d.get('usage'), dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def store_codex(snap):
+    with contextlib.suppress(OSError):
+        if snap is None:
+            os.unlink(CODEX_PATH)
+        else:
+            write_json(CODEX_PATH, snap, mode=0o600, indent=2, newline=True)
+
+
+def codex_view(result, stored, age=None):
+    """What the table shows for codex → None (no row) or {'snap': usage or None, 'note': dim remark, 'age': seconds since fetched}.
+    Like the accounts, a failed lookup keeps the last value and says how old it is."""
+    result = result or {}
+    if result.get('snap'):
+        return {'snap': result['snap'], 'note': '', 'age': age}
+    if result.get('none'):
+        return None
+    if result.get('note'):
+        return {'snap': None, 'note': result['note'], 'age': None}
+    if not stored:
+        return None  # nothing known yet: OpenClaw may have no ChatGPT login at all
+    mins = max(0, (now_ms() - (stored.get('at') or now_ms())) // 60000)
+    why = result.get('error')
+    return {'snap': stored, 'note': f'({mins}m old' + (f' · {why}' if why else '') + ')', 'age': None}
+
+
+def codex_remark(snap):
+    """Where the codex row comes from and what its columns cannot say → 'via OpenClaw · me@example.com · Day window 40% left'."""
+    out = ['via OpenClaw']
+    if snap.get('account'):
+        out.append(snap['account'])
+    elif (snap.get('logins') or 0) > 1:
+        out.append(f'the account it uses next (of {snap["logins"]})')
+    out += [f'{label} window {left_pct(pct)}% left' for label, pct, _ in snap['usage'].get('other') or []]
+    if snap.get('credits'):
+        out.append(f'{snap["credits"]:,.0f} credits')
+    return ' · '.join(out)
+
+
 # ── table ─────────────────────────────────────────────────────────────
 
 ANSI = re.compile(r'\033\[[0-9;]*m')
@@ -784,8 +967,9 @@ def when(iso, with_date):
 
 
 def to_minute(dt):
-    """Reset times arrive as 10:59:59.95 or 11:00:00.3 — snap to the nearest minute (11:00)."""
-    return (dt + datetime.timedelta(seconds=30)).replace(second=0, microsecond=0)
+    """Claude's reset times arrive as 10:59:59.95 or 11:00:00.3 → 11:00. A Codex reset can fall anywhere in a minute; its seconds
+    are dropped, as Codex does itself (12:06:36 → 12:06)."""
+    return (dt + datetime.timedelta(seconds=1)).replace(second=0, microsecond=0)
 
 
 def reset_ts(iso):
@@ -963,10 +1147,12 @@ def ago(sec):
 
 
 def table_lines(entries, live_key, verified, results, logged_in=True, *, pointer=False, cursor=None,
-                ages=None, compact=False, per_model=True, now_s=None, split=False):
+                ages=None, compact=False, per_model=True, now_s=None, split=False, codex=None, cols=10 ** 4):
     """Table + notes → list of lines. Keeps the entries order — row number = that order.
     The live screen (pointer) adds a ❯ column, inverts the cursor row (account key) and fills the 'Fetched' column from
     ages (key → seconds since fetched). 'Left/Total' = weekly limits on the shared scale (one 20x week = 100) + a Total row.
+    codex (codex_view) = one more row under them, without a number: cs shows that subscription but cannot switch it. Its remark is
+    always there, so unlike the other trailing notes it is shortened or left out when it would wrap at cols.
     compact = narrow terminal — drops Fetched, weekday/time of the weekly reset and team organization names, and shortens
     the per-model weekly column ('Fable weekly' → 'Fable'); per_model=False drops that column too (narrower still).
     split = return (table lines, note lines, table width) — the width counts the cells only, not a row's trailing note
@@ -978,17 +1164,41 @@ def table_lines(entries, live_key, verified, results, logged_in=True, *, pointer
     show_age = ages is not None and not compact
     amounts = {ekey(e): week_amount(e, s, now_s) for e, _, s, _ in shown}
     show_amt = any(a is not None for a in amounts.values())
+    cx = (codex or {}).get('snap')
     rel = {}  # time until the weekly reset — built first so the column lines up
-    for e, _, s, _ in shown:
+    for k, s in [(ekey(e), s) for e, _, s, _ in shown] + ([(CODEX, cx['usage'])] if cx else []):
         wk = (s or {}).get('weekly')
         t = reset_ts(wk[1]) if wk and wk[0] is not None else None
-        rel[ekey(e)] = (t, '' if t is None else ('reset passed' if t <= now_s else 'in ' + until(t, now_s)))
+        rel[k] = (t, '' if t is None else ('reset passed' if t <= now_s else 'in ' + until(t, now_s)))
     rel_w = max([dwidth(x) for _, x in rel.values()] + [0])
     head = ([''] if pointer else []) + ['', '#', 'Account', 'Plan'] \
         + (['Weekly · reset'] + (['Left/Total'] if show_amt else []) + ['5-hour'] if compact
            else ['Weekly left · reset'] + (['Left/Total'] if show_amt else []) + ['5-hour · reset']) \
         + ([scoped_name if compact else f'{scoped_name} weekly'] if scoped_name else []) + (['Fetched'] if show_age else [])
     sep = '/' if compact else ' / '
+
+    def limit_cells(k, s, amount, age):
+        """The columns from 'Weekly' on."""
+        ses, wk = s.get('session') or [None, None], s.get('weekly') or [None, None]
+        if wk[0] is None:
+            cells = ['-']
+        else:
+            t, text = rel[k]
+            when_txt = '' if not t else (f'  {pad(text, rel_w)}' if compact else f'  {pad(text, rel_w)}  ({wd_hm(t)})')
+            cells = [pad(pct_text(wk[0]), 4, True) + when_txt]
+        if show_amt:
+            cells.append(amount)
+        if ses[0] is None:
+            cells.append('-')
+        else:
+            cells.append(pad(pct_text(ses[0]), 4, True) + (f'  ({when(ses[1], False)})' if ses[1] else ''))
+        if scoped_name:
+            sc = s.get('scoped') or []
+            cells.append(pad(pct_text(sc[0][1]), 4, True) if sc else '-')
+        if show_age:
+            cells.append('' if age is None else c(ago(age), '2'))
+        return cells
+
     rows = []
     for i, (e, r, s, tail) in enumerate(shown, 1):
         k = ekey(e)
@@ -996,25 +1206,9 @@ def table_lines(entries, live_key, verified, results, logged_in=True, *, pointer
         cells = ([c('❯', '1') if k == cursor else ' '] if pointer else []) \
             + [c('▶', '1;36') if live else ' ', str(i), c(labs[k], '1') if live else labs[k], plan_name(e, compact)]
         if s:
-            ses, wk = s.get('session') or [None, None], s.get('weekly') or [None, None]
-            if wk[0] is None:
-                cells.append('-')
-            else:
-                t, text = rel[k]
-                when_txt = '' if not t else (f'  {pad(text, rel_w)}' if compact else f'  {pad(text, rel_w)}  ({wd_hm(t)})')
-                cells.append(pad(pct_text(wk[0]), 4, True) + when_txt)
-            if show_amt:
-                a = amounts[k]
-                cells.append('?' if a is None else pad(amount_text(a[0]), 3, True) + sep + amount_text(a[1]))
-            if ses[0] is None:
-                cells.append('-')
-            else:
-                cells.append(pad(pct_text(ses[0]), 4, True) + (f'  ({when(ses[1], False)})' if ses[1] else ''))
-            if scoped_name:
-                sc = s.get('scoped') or []
-                cells.append(pad(pct_text(sc[0][1]), 4, True) if sc else '-')
-            if show_age:
-                cells.append(c(ago(ages[k]), '2') if r.get('usage') and k in ages else '')
+            a = amounts[k]
+            cells += limit_cells(k, s, '?' if a is None else pad(amount_text(a[0]), 3, True) + sep + amount_text(a[1]),
+                                 ages.get(k) if show_age and r.get('usage') else None)
             if s.get('extra'):
                 tail += c('  ⚠extra' if compact else '  ⚠ extra usage', '1;33')
         else:
@@ -1030,11 +1224,21 @@ def table_lines(entries, live_key, verified, results, logged_in=True, *, pointer
         cells += [''] * (len(head) - len(cells))
         tail = c(f'  = {rem / 100:.1f} × one 20x week' + (f' ({", ".join(unknown)}: unknown plan, not counted)' if unknown else ''), '2')
         rows.append((None, cells, tail))
+    if codex:  # below the Total — another provider's allowance, not on the shared scale
+        cells = ([' '] if pointer else []) + [' ', '', CODEX, clip(str(cx.get('plan') or '-'), 16) if cx else '']
+        cells += limit_cells(CODEX, cx['usage'], '', codex['age']) if cx else []
+        rows.append((None, cells, ('  ' if cx else '') + codex['note'] if codex['note'] else ''))
     widths = [dwidth(h) for h in head]
     for _, cells, _ in rows:
         for j, x in enumerate(cells):
             widths[j] = max(widths[j], dwidth(x))
     table_w = sum(widths) + 2 * (len(head) - 1)  # cells and separators — a row's trailing note is not counted
+    if codex:
+        k, cells, note = rows[-1]
+        if not note and not compact:
+            full = codex_remark(cx)
+            note = next(('  ' + x for x in (full, full.split(' · ')[0]) if table_w + 2 + dwidth(x) <= cols), '')
+        rows[-1] = (k, cells, c(note, '2') if note else '')
     grid = ['  '.join(pad(c(h, '2'), widths[j]) for j, h in enumerate(head)).rstrip()]
     for k, cells, tail in rows:
         line = '  '.join(pad(x, widths[j]) for j, x in enumerate(cells))
@@ -1068,19 +1272,19 @@ def fitted_table(cols, *args, **kw):
     """Table that fits the terminal — wide layout first, then compact, then compact without the per-model weekly column.
     Measured on the cells only (see table_lines): a trailing note may wrap, the columns stay put. → (table lines, notes)"""
     for compact, per_model in ((False, True), (True, True), (True, False)):
-        grid, notes, width = table_lines(*args, compact=compact, per_model=per_model, split=True, **kw)
+        grid, notes, width = table_lines(*args, compact=compact, per_model=per_model, split=True, cols=cols, **kw)
         if width <= cols or (compact and not per_model):
             return grid, notes
 
 
-def render(entries, live_key, verified, results, logged_in=True):
+def render(entries, live_key, verified, results, logged_in=True, codex=None):
     """Prints entries in order_by_reset order — row number = that order. Compact layout on narrow terminals."""
     now = local_dt()
     print(c('Claude accounts · remaining usage', '1') + c(' · soonest weekly reset first', '1;36')
           + c(f'   {now.month}/{now.day} {DAYS[now.weekday()]} {now:%H:%M}', '2'))
     print()
     cols = shutil.get_terminal_size((10 ** 4, 40)).columns if sys.stdout.isatty() else 10 ** 4
-    grid, notes = fitted_table(cols, entries, live_key, verified, results, logged_in, now_s=now.timestamp())
+    grid, notes = fitted_table(cols, entries, live_key, verified, results, logged_in, now_s=now.timestamp(), codex=codex)
     print('\n'.join(grid + notes))
     print(auto_status_line())
 
@@ -1151,9 +1355,21 @@ def collect(keys=None):
 
 
 def status(show=True):
-    entries, oauth, key, verified, results, logged_in = collect()
-    if show:
-        render(entries, key, verified, results, logged_in)
+    ask = CodexFetch(CODEX_WAIT) if show and openclaw_bin() else None  # alongside the Claude lookups
+    try:
+        entries, oauth, key, verified, results, logged_in = collect()
+        if show:
+            codex = None
+            if ask:
+                ask.join(CODEX_WAIT)
+                got = ask.result or {'error': 'OpenClaw did not answer'}
+                if got.get('snap') or got.get('none'):
+                    store_codex(got.get('snap'))
+                codex = codex_view(got, load_codex(), age=0)
+            render(entries, key, verified, results, logged_in, codex)
+    finally:
+        if ask:
+            ask.stop()
     return entries, oauth, key, verified
 
 
@@ -1167,6 +1383,8 @@ def pick(entries, arg):
     for e in entries:
         if labs[ekey(e)].lower() == a:
             return e
+    if a == CODEX and openclaw_bin():
+        raise CsError('codex is only shown, not switched — it is the ChatGPT account OpenClaw runs its agents on, and OpenClaw picks it')
     for match in (lambda e: e['email'].lower() == a,
                   lambda e: a and (a in e['email'].lower() or a in labs[ekey(e)].lower())):
         hits = [e for e in entries if match(e)]
@@ -1839,6 +2057,29 @@ class Watch:
         self.hist = []            # (time, key, 5-hour used %, weekly used %) — burn rate of the current account
         self.settings_seen = None
         self.log_seen, self.log_cache = None, []
+        # codex row — asked on its own thread, independent of the Claude jobs
+        self.codex_job, self.codex_due = None, 0.0
+        self.codex, self.codex_got, self.codex_at = load_codex(), None, 0.0  # last usage · last answer · when it came
+
+    def step_codex(self, now, wake=None):
+        """Take in OpenClaw's answer and ask again when it is time (as often as for an idle account)."""
+        job = self.codex_job
+        if job is not None and job.result is not None:
+            self.codex_job, self.codex_got, self.codex_at = None, job.result, now
+            self.codex_due = now + (min(IDLE_EVERY, 60.0) if job.result.get('error') else IDLE_EVERY)
+            if job.result.get('snap') or job.result.get('none'):
+                self.codex = job.result.get('snap')
+                store_codex(self.codex)
+            usage = (self.codex or {}).get('usage') or {}
+            for lim in (usage.get('weekly'), usage.get('session')):
+                rt = future_reset(lim, now)
+                if rt and rt + 5 < self.codex_due:
+                    self.codex_due = rt + 5  # look again right after a reset
+        if self.codex_job is None and now >= self.codex_due and not self.quitting:
+            if openclaw_bin():
+                self.codex_job = CodexFetch(CODEX_WAIT_LIVE, wake)
+            else:
+                self.codex, self.codex_got, self.codex_due = None, None, now + IDLE_EVERY
 
     def submit(self, worker, *job):
         self.inflight += 1
@@ -2091,6 +2332,7 @@ class Watch:
                 waiting.append(f'{labs[k]} in {span(self.due[k] - now)}')  # rate-limited accounts keep waiting
             else:
                 self.due[k] = 0
+        self.codex_due = 0.0
         self.msgs = [c('rate limited, still waiting: ' + ' · '.join(waiting), '33')] if waiting else []
 
     def blocked_line(self, now):
@@ -2129,6 +2371,9 @@ class Watch:
         cond = '' if cols < 120 else f' (≤{AUTO_FLOOR:g}% left, or draining fast enough to hit 0 before the next check)'
         return head + c(f' — {name} is first in line · when it runs low{cond} → ', '2') + c(labs[ekey(tgt)], '1')
 
+    def codex_row(self, now):
+        return codex_view(self.codex_got, self.codex, age=now - self.codex_at)
+
     def log_lines(self):
         """Auto-switch log (last 3 lines within a day) — read from the file so moves by other screens show too."""
         try:
@@ -2155,7 +2400,7 @@ class Watch:
         else:
             ages = {k: now - t for k, t in self.fetched.items()}
             grid, notes = fitted_table(cols, self.entries, self.live, self.verified, self.results, self.logged_in,
-                                       pointer=True, cursor=self.cursor, ages=ages, now_s=now)
+                                       pointer=True, cursor=self.cursor, ages=ages, now_s=now, codex=self.codex_row(now))
             lines += grid + notes
             if len(self.entries) == 1:
                 lines.append(c('To add another account, quit with q and run cs add — it will show up here.', '2'))
@@ -2235,6 +2480,7 @@ def watch():
         now = time.time()
         w.sync_auto()
         w.schedule(worker, now)
+        w.step_codex(now, wake)
         if w.quitting and (not w.inflight or st['force']):
             return False
         size = scr.size()
@@ -2297,6 +2543,8 @@ def watch():
         # finish the running job — an idle account whose token was just rotated must be saved, or it needs a new login
         worker.join(timeout=3 if st['force'] else 60)
         w.auto_lock.release()  # let another screen take over auto-switch
+        if w.codex_job:
+            w.codex_job.stop()
         scr.leave()
         for sig, fn in old.items():
             with contextlib.suppress(OSError, ValueError, TypeError):
@@ -2305,7 +2553,7 @@ def watch():
             with contextlib.suppress(OSError):
                 os.close(fd)
     if w.loaded and w.entries:  # leave the last table visible after exit
-        render(w.entries, w.live, w.verified, w.results, w.logged_in)
+        render(w.entries, w.live, w.verified, w.results, w.logged_in, w.codex_row(time.time()))
     for m in w.msgs:
         print(m)
     return 0
@@ -2334,6 +2582,9 @@ auto-switch: while a live cs screen is open it keeps the first-in-line account (
          draining account just before it runs dry (≤{AUTO_FLOOR:g}% left, or draining fast enough to hit 0 before the next check)
          for the next account in line. It never moves onto an account with extra usage enabled, or one with ≤{AUTO_MIN:g}% left.
          Nothing moves while no screen is open — keep one running with cs keep. Log: ~/.claude-accounts/auto-switch.log
+
+codex:   when OpenClaw runs on this machine, the row under the accounts is the ChatGPT/Codex subscription its agents use. It is only
+         shown — OpenClaw keeps that login itself, so cs cannot switch it. CS_OPENCLAW_BIN=off hides the row.
 
 team seats: if an email has both a personal subscription and a team seat, run cs add once more and choose the team when
          the browser asks for an organization. The seat is stored separately as <name>-team; the personal entry stays.

@@ -53,6 +53,9 @@ comes first keeps the most usable quota alive across all accounts.
   browser — the seat is stored separately as `name-team`.
 - **`cs keep`** runs the screen inside a tmux session so a closed window or a dropped SSH session does not
   stop auto-switching.
+- **Codex in the same table** (optional) — when [OpenClaw](https://github.com/openclaw/openclaw) runs on the
+  machine, one more row shows what is left of the ChatGPT/Codex subscription its agents use. Shown only, see
+  [Codex row](#codex-row-through-openclaw).
 
 ## Install
 
@@ -105,6 +108,26 @@ The usage API only returns percentages. Anthropic publishes multipliers for the 
 ([Classmethod, 2026-08](https://dev.classmethod.jp/)) that matched `/usage` percentages against
 locally logged token usage; override it with `CS_WEEK_RATIO`.
 
+### Codex row (through OpenClaw)
+
+```
+          Total                                                      257 / 329
+          codex       Pro 100        97%  in 6d 14h   (Thu 12:06)                -               -              now  via OpenClaw · me@example.com
+```
+
+[OpenClaw](https://github.com/openclaw/openclaw) can run agents on a ChatGPT/Codex subscription next to Claude. When the
+`openclaw` command is on the machine and has a ChatGPT login, `cs` adds that subscription under the Claude accounts: plan,
+weekly limit left and its reset, the 5-hour window on plans that have one, and purchased credits.
+
+- **Shown only.** The row has no number, is not part of `Total` (the plans are not comparable) and never takes part in
+  auto-switch. OpenClaw keeps the login in its own store, so `cs` could not move its agents by swapping `~/.codex/auth.json`.
+  With several ChatGPT logins OpenClaw picks the account itself; the row is the one it uses next.
+- **No extra login, no tokens.** `cs` asks the running gateway (`openclaw gateway call models.authStatus`), which reads the
+  limits anyway. Only the last percentages, reset times and the account name are kept, in `~/.claude-accounts/codex.json`.
+- It is asked as often as an idle account, in the background: a slow or stopped gateway holds up nothing. The row then keeps
+  the last value and says how old it is.
+- No OpenClaw, or no ChatGPT login in it: no row. `CS_OPENCLAW_BIN=off` hides it.
+
 ### Auto-switch rules
 
 | Situation | What happens |
@@ -133,6 +156,8 @@ finishes on the account it started with.
 | `CS_WEEK_RATIO` | `3.5` | one Max 20x week ÷ one Max/Team 5x week |
 | `CS_VAULT_DIR` | `~/.claude-accounts` | where logins, backups, settings and the log live |
 | `CS_CLAUDE_BIN` | `claude` on PATH | the CLI used by `cs add` |
+| `CS_OPENCLAW_BIN` | `openclaw` on PATH, else `~/.openclaw/bin/openclaw` | the command asked for the Codex row; `off` hides the row |
+| `CS_OPENCLAW_WAIT` | `6` | seconds `cs ls` waits for OpenClaw before it shows the last value (the live screen asks in the background) |
 | `CS_CRED_STORE` | `keychain` on macOS, `file` elsewhere | where the CLI keeps the login: `file` = `.credentials.json`, `keychain` = the macOS keychain item |
 | `CS_SECURITY_BIN` | `security` | the keychain tool (tests point it at a stand-in) |
 | `CLAUDE_CONFIG_DIR` | unset | honoured like the CLI honours it: moves `.credentials.json`, `.claude.json` and the locks, and suffixes the keychain service name |
@@ -197,9 +222,9 @@ python3 -I test_cs.py                    # ~2 minutes — the platform's login s
 python3 -I test_cs.py --store keychain   # the keychain path anywhere (on Linux through a stand-in for `security`)
 ```
 
-33 scenarios / 166 checks against a fake `HOME` and a fake API server (token rotation, single-use refresh
-tokens, User-Agent check, per-account reset times, rate limiting, team seats), plus 4 keychain scenarios
-in keychain mode (183 checks in total: the keychain next to a leftover file, the file-only fallback, long
+37 scenarios / 219 checks against a fake `HOME` and a fake API server (token rotation, single-use refresh
+tokens, User-Agent check, per-account reset times, rate limiting, team seats) and a stand-in for `openclaw`, plus 4 keychain
+scenarios in keychain mode (236 checks in total: the keychain next to a leftover file, the file-only fallback, long
 items, a locked keychain). The live screen is driven on a real pty; auto-switch scenarios ramp usage over time to exercise the
 burn-rate rule; `cs keep` uses a private tmux server. Real logins are never touched: keychain runs use
 `CLAUDE_CONFIG_DIR`, so they address a test-only keychain item that is deleted afterwards. CI runs the file

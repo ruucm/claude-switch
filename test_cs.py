@@ -536,7 +536,8 @@ print('Login successful.')
 ''')
     os.chmod(fake, 0o755)
     env = dict(os.environ, HOME=home, CS_API_BASE=base, CS_TOKEN_URL=base + '/v1/oauth/token',
-               CS_CLAUDE_BIN=fake, CS_LOCK_WAIT='2', NO_COLOR='1', CS_CRED_STORE=STORE)
+               CS_CLAUDE_BIN=fake, CS_LOCK_WAIT='2', NO_COLOR='1', CS_CRED_STORE=STORE,
+               CS_OPENCLAW_BIN='off')  # never ask an OpenClaw that happens to run on this machine (S36 · S37 use a stand-in)
     if STORE == 'keychain':  # the CLI with CLAUDE_CONFIG_DIR set: .claude.json and the locks move there, the keychain service gets a suffix
         env.update(CLAUDE_CONFIG_DIR=os.path.join(home, '.claude'), CS_SECURITY_BIN=SECURITY,
                    CS_VAULT_DIR=os.path.join(home, '.claude-accounts'))
@@ -1402,6 +1403,198 @@ print('Login successful.')
     text = strip_ansi(raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw)
     check(rc == 0 and 'removed joe' in text and not vault_files(home, B), 'y → joe removed')
     check(live(home)['refreshToken'] == rt_dean(), 'login in use untouched')
+
+    print('S36 codex row — the ChatGPT/Codex limits OpenClaw reports · under the Total, without a number · a failed lookup keeps the last value')
+    oc_dir = os.path.join(home, 'openclaw')
+    os.makedirs(oc_dir)
+    oc_bin, oc_mode, oc_calls = (os.path.join(oc_dir, n) for n in ('openclaw', 'mode.json', 'calls'))
+    with open(oc_bin, 'w') as f:
+        f.write(f"""#!{sys.executable}
+import json, os, sys, time
+with open({oc_calls!r}, 'a') as f:
+    f.write(json.dumps([os.getpid(), sys.argv[1:]]) + chr(10))
+m = json.load(open({oc_mode!r}))
+time.sleep(m['sleep'])
+sys.stdout.write(m['out'])
+sys.exit(m['rc'])
+""")
+    os.chmod(oc_bin, 0o755)
+    store = os.path.join(home, '.claude-accounts', 'codex.json')
+    cenv = dict(env, CS_OPENCLAW_BIN=oc_bin, CS_OPENCLAW_WAIT='3')
+    reset_at = (int(time.time()) // 60 + 6 * 1440 + 14 * 60) * 60 + 36  # 6d 14h from now, 36 seconds past the minute
+
+    def login(pid, status='ok', typ='oauth'):
+        return {'profileId': pid, 'type': typ, 'status': status, 'source': 'saved'}
+
+    def openai(used=3, logins=(), order=None, **usage):
+        """The openai part of a models.authStatus reply, as OpenClaw 2026.12 sends it (a Pro 100 plan has a weekly window only)."""
+        p = {'provider': 'openai', 'authProvider': 'openai', 'displayName': 'OpenAI', 'status': 'ok',
+             'profiles': list(logins) or [login('openai:account-1', 'expired'), login('openai:me@example.com')],
+             'profileOrder': ['openai:me@example.com'] if order is None else order,
+             'usage': {'providerId': 'openai', 'windows': [{'label': '168h', 'usedPercent': used, 'resetAt': reset_at * 1000}],
+                       'plan': 'prolite', 'billing': [{'type': 'balance', 'amount': 0, 'unit': 'credits'}]}}
+        p['usage'].update(usage)
+        return p
+
+    def says(*providers, out=None, rc=0, sleep=0):
+        if out is None:
+            other = {'provider': 'lmstudio', 'status': 'static', 'profiles': [login('lmstudio:default', 'static', 'api_key')]}
+            out = json.dumps({'ts': 1, 'providers': [other, *providers], 'usageRefreshAt': 2}, indent=2) + '\n'
+        with open(oc_mode + '.tmp', 'w') as f:
+            json.dump({'out': out, 'rc': rc, 'sleep': sleep}, f)
+        os.replace(oc_mode + '.tmp', oc_mode)
+
+    def oc_log():
+        try:
+            with open(oc_calls) as f:
+                return [json.loads(ln) for ln in f]
+        except FileNotFoundError:
+            return []
+
+    def gone(pid, timeout=3):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def crun(*args, **extra):
+        p = subprocess.run([sys.executable, '-I', CS, *args], env=dict(cenv, **extra), capture_output=True, text=True, timeout=60)
+        outputs.append(p.stdout + p.stderr)
+        return p
+
+    def codex_line(out):
+        return next((ln for ln in out.split('\n') if re.match(r'^[❯ ]?\s*codex(\s|$)', ln)), None)
+
+    S.usage.update({A: (5, 60, 62), (C, OC): (10, 20, 30), (A, ORG_T): (25, 50, None)})
+    plain = run('ls')
+    says(openai())
+    p = crun('ls')
+    print(p.stdout)
+    lines = p.stdout.split('\n')
+    row = codex_line(p.stdout) or ''
+    at = datetime.datetime.fromtimestamp(reset_at)
+    check(p.returncode == 0 and re.search(r'^ +codex +Pro 100 +97% +in 6d 1[34]h +\(' + at.strftime('%a %H:%M') + r'\) +- +- +via OpenClaw · me@example\.com$', row) is not None,
+          f'codex · Pro 100 · 97% · reset {at:%a %H:%M} (seconds dropped) · no 5-hour window · which account ({row.strip()})')
+    tot = next(i for i, ln in enumerate(lines) if ln.strip().startswith('Total'))
+    check(lines[tot + 1] == row and lines[tot].split() == next(ln for ln in plain.stdout.split('\n') if ln.strip().startswith('Total')).split(),
+          'it sits under the Total row · the Claude total does not change')
+    check([r[:2] for r in table_rows(p.stdout)] == [r[:2] for r in table_rows(plain.stdout)], 'no row number — the Claude rows keep theirs')
+    check([a for _, a in oc_log()] == [['gateway', 'call', 'models.authStatus', '--json', '--timeout', '3000', '--params', '{"refreshUsage":true}']],
+          'one openclaw call: models.authStatus with refreshUsage')
+    d = jload(store)
+    check(oct(os.stat(store).st_mode & 0o777) == '0o600' and set(d) == {'account', 'logins', 'plan', 'usage', 'credits', 'at'},
+          f'the last value is kept in codex.json (600) — no tokens in it ({sorted(d)})')
+    says(out=json.dumps({'ok': False, 'error': {'type': 'gateway_transport_error', 'kind': 'timeout', 'message': 'gateway timeout after 3000ms'}}), rc=1)
+    p = crun('ls')
+    row = codex_line(p.stdout) or ''
+    check(p.returncode == 0 and ' 97% ' in row and row.endswith('(0m old · OpenClaw gateway not reachable)') and len(table_rows(p.stdout)) == 3,
+          f'gateway down → last value with its age · the accounts are unaffected ({row.strip()})')
+    says(out=json.dumps({'ok': False, 'error': {'type': 'gateway_request_error', 'message': 'Provider usage refresh failed for openai. Try again later.'}}), rc=1)
+    check('(0m old · OpenClaw: Provider usage refresh failed for openai. Try again later.)' in (codex_line(crun('ls').stdout) or ''), 'refused request → its message')
+    says(out='openclaw: command moved\n')
+    check('(0m old · no usable answer from OpenClaw)' in (codex_line(crun('ls').stdout) or ''), 'output without JSON → last value')
+    says(openai(50), sleep=60)
+    t0 = time.time()
+    p = crun('ls', CS_OPENCLAW_WAIT='1')
+    took = time.time() - t0
+    check('97%' in (codex_line(p.stdout) or '') and '(0m old · OpenClaw did not answer)' in p.stdout and took < 8, f'a hanging openclaw → last value after a short wait ({took:.1f}s)')
+    check(gone(oc_log()[-1][0]), 'the hanging openclaw process was ended')
+    check('97%' in (codex_line(crun('ls', CS_OPENCLAW_BIN=oc_bin + '-missing').stdout) or ''), 'an openclaw that does not start → last value')
+    n = len(oc_log())
+    p = crun('ls', CS_OPENCLAW_BIN='off')
+    check(codex_line(p.stdout) is None and len(oc_log()) == n and p.stdout.split('\n')[2:] == plain.stdout.split('\n')[2:],
+          'CS_OPENCLAW_BIN=off → nothing is asked, the table is the one without OpenClaw')
+    two = [login('openai:me@example.com'), login('openai:work@example.com')]
+    says(openai(logins=two, order=[x['profileId'] for x in two], plan='plus', billing=[{'type': 'balance', 'amount': 1250, 'unit': 'credits'}],
+                windows=[{'label': '5h', 'usedPercent': 80, 'resetAt': (int(time.time()) + 7200) * 1000}, {'label': 'Week', 'usedPercent': 45, 'resetAt': reset_at * 1000},
+                         {'label': 'Day', 'usedPercent': 60}]))
+    p = crun('ls')
+    print(codex_line(p.stdout))
+    check(re.search(r'codex +Plus +55% +in 6d 1[34]h +\(\w{3} \d\d:\d\d\) +20% +\(\d\d:\d\d\) +- +via OpenClaw · the account it uses next \(of 2\) · Day window 40% left · 1,250 credits$',
+                    codex_line(p.stdout) or '') is not None, '5-hour + weekly windows in their columns · two logins → no guess which one · other window · credits')
+    says(openai(usage=None, logins=[login('openai:me@example.com', 'expired')], windows=[], billing=[]))
+    check('login expired — sign in again in OpenClaw' in (codex_line(crun('ls').stdout) or ''), 'expired login → says so')
+    says(openai(windows=[], billing=[]))
+    check('OpenClaw reports no usage for this login' in (codex_line(crun('ls').stdout) or ''), 'signed in but no usage → says so')
+    p = crun('codex')
+    check(p.returncode == 1 and 'codex is only shown, not switched' in p.stderr and live(home)['refreshToken'] == rt_dean(), 'cs codex → explains, switches nothing')
+    says({'provider': 'openai', 'status': 'static', 'profiles': [login('openai:key', 'static', 'api_key')]})
+    p = crun('ls')
+    check(codex_line(p.stdout) is None and not os.path.exists(store), 'only an API key in OpenClaw → no row · the kept value is dropped')
+    says(out='{}')
+    check(codex_line(crun('ls').stdout) is None, 'nothing from OpenAI at all → no row')
+    says(out='', rc=1)
+    check(codex_line(crun('ls').stdout) is None, 'lookup fails and nothing is known yet → no row')
+    check([m.codex_reply({'providers': [openai(plan=x)]})['snap']['plan'] for x in ('prolite', 'pro', 'promax', 'some_new_plan')]
+          == ['Pro 100', 'Pro 200', 'Pro 500', 'some new plan'], 'plan names as Codex shows them · an unknown one as it comes')
+
+    print('S37 codex row on the live screen — own thread: a hanging gateway holds up neither switching nor quitting · r asks again · never selectable')
+    says(openai())
+    lenv = dict(tenv, CS_OPENCLAW_BIN=oc_bin, CS_IDLE_INTERVAL='300')
+    t = Tui(lenv, cols=170)
+    tuis.append(t)
+    f = t.wait(lambda f: len(screen_rows(f)) == 3 and 'via OpenClaw' in f) or ''
+    print(f)
+    row = codex_line(f) or ''
+    check(re.search(r'codex +Pro 100 +97% .* now +via OpenClaw · me@example\.com$', row) is not None, f'row with its age in the Fetched column ({row.strip()})')
+    last = screen_rows(f)[-1][3]
+    t.send('\x1b[F\x1b[B\x1b[B')  # End, then ↓ ↓
+    f = t.wait(lambda f: screen_rows(f) and screen_rows(f)[-1][0], 5) or ''
+    check(bool(f) and [r[3] for r in screen_rows(f) if r[0]] == [last] and (codex_line(f) or '').startswith(' '), f'End · ↓ stops at the last account ({last}) — the cursor never reaches codex')
+    n = len(oc_log())
+    t.idle(1.5)
+    check(len(oc_log()) == n, 'asked as rarely as an idle account is')
+    t.resize(140)
+    f = t.wait(lambda f: (codex_line(f) or '').endswith('via OpenClaw'), 5) or ''
+    check(bool(f) and dwidth(codex_line(f)) <= 140, '140 columns: the remark is shortened instead of wrapping')
+    t.resize(125)
+    f = t.wait(lambda f: 'Fetched' in f and (codex_line(f) or '').endswith('ago') or (codex_line(f) or '').endswith('now'), 5) or ''
+    check(bool(f) and dwidth(codex_line(f)) <= 125, '125 columns: no remark · the columns stay')
+    t.resize(170)
+    says(openai(41))
+    t.send('r')
+    f = t.wait(lambda f: ' 59% ' in (codex_line(f) or ''), 8) or ''
+    check(bool(f) and len(oc_log()) == n + 1, 'r → asks again right away (59%)')
+    says(openai(50), sleep=60)
+    t.send('r')
+    deadline = time.time() + 8
+    while len(oc_log()) < n + 2 and time.time() < deadline:
+        t.pump(0.1)
+    hung = oc_log()[-1][0]
+    jay_n = next(r[2] for r in screen_rows(t.frame()) if r[3] == 'jay')
+    t0 = time.time()
+    t.send(jay_n + '\r')
+    f = t.wait(lambda f: '✓ switched to jay' in f, 8) or ''
+    check(bool(f) and live(home)['refreshToken'] == rt_jay() and ' 59% ' in (codex_line(f) or ''), f'switching works while openclaw hangs ({time.time() - t0:.1f}s) · the last value stays')
+    t0 = time.time()
+    t.send('q')
+    rc, raw = t.finish()
+    took = time.time() - t0
+    tail = strip_ansi(raw[raw.rfind('\x1b[?1049l'):])
+    check(rc == 0 and took < 5 and gone(hung), f'q quits at once ({took:.1f}s) and ends the hanging openclaw process')
+    check(' 59% ' in (codex_line(tail) or ''), 'the table left on the normal screen has the row too')
+    says(openai())
+    t = Tui(lenv, cols=80)
+    tuis.append(t)
+    f = t.wait(lambda f: len(screen_rows(f)) == 3 and ' 97% ' in (codex_line(f) or '')) or ''
+    print(f)
+    row = codex_line(f) or ''
+    check(bool(row) and 'via' not in row and dwidth(row) <= 80 and row.rstrip().endswith('-'), f'80 columns: the same columns, no remark ({row.strip()})')
+    says(openai(), sleep=60)
+    n = len(oc_log())
+    t.send('r')
+    deadline = time.time() + 8
+    while len(oc_log()) < n + 1 and time.time() < deadline:
+        t.pump(0.1)
+    hung = oc_log()[-1][0]
+    os.kill(t.p.pid, signal.SIGHUP)
+    t.finish()
+    check(gone(hung), 'the terminal goes away (SIGHUP) → the openclaw process is ended as well')
+    check(not any(os.path.exists(x) for x in locks), 'no locks left')
 
     print('S33 no token ever appears in the output')
     blob = '\n'.join(outputs)
