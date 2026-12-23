@@ -53,6 +53,9 @@ comes first keeps the most usable quota alive across all accounts.
   browser — the seat is stored separately as `name-team`.
 - **`cs keep`** runs the screen inside a tmux session so a closed window or a dropped SSH session does not
   stop auto-switching.
+- **Token accounts** (`cs add-token`) — a `claude setup-token` token can be used by several macOS users at once (a
+  normal login cannot). It is switched, shown and auto-switched like any account, and `CS_SHARE_CMD` can hand it to
+  the other users after every switch. See [Token accounts](#token-accounts-setup-tokens).
 - **Codex in the same table** (optional) — when [OpenClaw](https://github.com/openclaw/openclaw) runs on the
   machine, one more row shows what is left of the ChatGPT/Codex subscription its agents use. Shown only, see
   [Codex row](#codex-row-through-openclaw).
@@ -82,6 +85,8 @@ cs                live screen (outside a terminal: prints the table once)
 cs ls             print the table once
 cs 2 · cs joe     switch to that account (numbers follow the table order; names are stable)
 cs add [email]    log a new account in and store it
+cs add-token NAME [PLAN]   store a token from `claude setup-token` (piped in, or typed at a hidden prompt; PLAN: Max 20x default · Max 5x · Team 5x · Pro)
+cs share          run CS_SHARE_CMD for the login in use (token accounts only)
 cs rm [n|name]    remove a stored account (alone: pick it with ↑↓; asks first, -y skips; the file moves to ~/.claude-accounts/removed/)
 cs auto [on|off]  show / enable / disable auto-switch
 cs keep           live screen inside tmux session "cs" (run again to re-attach)
@@ -128,6 +133,45 @@ weekly limit left and its reset, the 5-hour window on plans that have one, and p
   the last value and says how old it is.
 - No OpenClaw, or no ChatGPT login in it: no row. `CS_OPENCLAW_BIN=off` hides it.
 
+### Token accounts (setup-tokens)
+
+```
+       #  Account     Plan              Weekly left · reset          Left/Total  5-hour · reset   Fable weekly  Fetched
+       2  team-bot    Max 20x · token    38%  in 2d     (Fri 20:00)   38 / 100    65%  (22:15)    -             2m ago
+```
+
+A normal login cannot be shared between macOS users: its refresh token is single-use, so the first refresh on one side
+logs the other out. `claude setup-token` makes a token that can be shared — valid for a year, scope `user:inference` only,
+no refresh token. `cs add-token NAME [PLAN]` stores one (`pbpaste | cs add-token team-bot`, or paste it at the hidden
+prompt). It is checked with one request (a revoked or mistyped token is refused) and saved like every login, `600`.
+
+- **Switching** writes it the same way as any login — same locks, backup first, only `claudeAiOauth` is replaced (with
+  `refreshToken: null`), and `oauthAccount` is removed from `.claude.json`. Claude Code runs on it as usual; it just shows
+  no email (it cannot look one up with that scope). Switching back to a normal account restores `oauthAccount`.
+- **Limits** — the usage API refuses the token's scope, so `cs` sends one tiny request (one output token from the smallest
+  model) and reads the limits from the answer's rate-limit headers (`anthropic-ratelimit-unified-5h-*` / `-7d-*`, also on a
+  429). Each such probe spends a sliver of quota and can open the 5-hour window of an idle account, so a token account is
+  probed less often: every 2 minutes while in use, every 15 minutes otherwise (`CS_TOKEN_INTERVAL` /
+  `CS_TOKEN_IDLE_INTERVAL`); in between every `cs` reuses the last probe and says how old it is. A 429 without limits backs
+  off like the usage API. There is no per-model weekly data (that column shows `-`).
+- **Never refreshed, never sent to `/api/oauth/*`.** The login in use is the token account whose token it holds.
+  A revoked or expired token shows as such and cannot be switched to; `cs add-token NAME` again replaces it.
+- **Same account twice?** No email, so `cs` cannot tell which Claude account a token belongs to. When a new token's weekly
+  reset equals another account's, `cs add-token` warns: probably the same account, whose quota the `Total` would count twice.
+- **Auto-switch** treats token accounts like any other account (same rules, drain checks spaced by the probe interval).
+
+**Sharing with other users — `CS_SHARE_CMD`.** Set it to a command line, and after every switch to a token account (by
+hand or by auto-switch) `cs` runs it with `{"claudeAiOauth": {…}}` of the login now in use on stdin and
+`CS_SHARE_ACCOUNT=<name>` in its environment. The command decides how to reach the other users (for each one: replace
+`claudeAiOauth` in its own `Claude Code-credentials` item, keep the other keys, drop `oauthAccount` from its
+`.claude.json`). A non-zero exit or no answer within `CS_SHARE_TIMEOUT` is shown and logged in `auto-switch.log`.
+`cs share` runs it again for the token account in use. A normal login is never passed to it — switching to one prints a
+warning that the other users were not moved.
+
+```sh
+export CS_SHARE_CMD="$HOME/bin/share-claude-login"   # reads the JSON from stdin
+```
+
 ### Auto-switch rules
 
 | Situation | What happens |
@@ -150,6 +194,10 @@ finishes on the account it started with.
 | `CS_INTERVAL` | `60` | seconds between fetches for the current account |
 | `CS_IDLE_INTERVAL` | `300` | seconds between fetches for idle accounts |
 | `CS_LIMIT_BACKOFF` | `300` | first back-off after a 429/403 from the usage API (doubles, max 1 h) |
+| `CS_TOKEN_INTERVAL` | `120` | seconds between probes of a token account in use |
+| `CS_TOKEN_IDLE_INTERVAL` | `900` | seconds between probes of an idle token account |
+| `CS_SHARE_CMD` | unset | command run after every switch to a token account, with its login on stdin (see [Token accounts](#token-accounts-setup-tokens)) |
+| `CS_SHARE_TIMEOUT` | `20` | seconds `CS_SHARE_CMD` may take before it is stopped |
 | `CS_AUTO_FLOOR` | `1` | % left at which a draining account is abandoned |
 | `CS_AUTO_MIN` | `5` | minimum % left (both windows) for an account to be moved onto |
 | `CS_AUTO_COOLDOWN` | `30` | seconds before auto-switch is evaluated again after a move |
@@ -191,6 +239,10 @@ keychain code, the Linux build has it compiled out):
   writes the rotated token to the vault immediately.
 - Usage comes from `GET /api/oauth/usage` (what `/usage` shows), identity from `GET /api/oauth/profile`.
   Both are rate limited; `cs` backs off like the CLI (Retry-After, else 5 min doubling up to 1 h).
+- A setup-token (scope `user:inference`) gets 403 from both. Every `POST /v1/messages` answer, a 429 included, carries
+  `anthropic-ratelimit-unified-{5h,7d}-{utilization,reset,status}` (utilization a fraction, reset in epoch seconds; the
+  5-hour ones only while that window runs) — that is where a token account's numbers come from. A login item whose
+  `claudeAiOauth` holds the token with `refreshToken: null` works with the CLI (checked with 2.1.327 and 2.1.353).
 - A login token is bound to one organization. The same email can hold a personal plan and a team seat;
   the browser login asks which one. While a team seat is in use, that team's managed settings apply.
 
@@ -201,7 +253,10 @@ keychain code, the Linux build has it compiled out):
 3. The current login is stored on every run; the outgoing login is backed up before every switch (last 30 kept).
 4. An unverified identity never overwrites a vault entry that holds a different token.
 5. Same email, different organization = different account; a team login never overwrites the personal entry.
-6. Auto-switch re-fetches every account right before acting and does nothing if the picture changed meanwhile.
+6. Auto-switch re-fetches every account right before acting and does nothing if the picture changed meanwhile
+   (a token account's probe counts when it is no older than `CS_TOKEN_INTERVAL`).
+7. A token account is never refreshed and never sent to `/api/oauth/*`; `CS_SHARE_CMD` only ever gets a login without a
+   refresh token.
 
 Do not use `/logout` inside `claude` — it can invalidate the stored login of that account. Use `cs add` instead of `/login`.
 
@@ -211,6 +266,8 @@ Do not use `/logout` inside `claude` — it can invalidate the stored login of t
 - On macOS the keychain item's access list trusts the `security` tool, so any process running as you can
   read the login with one command — that is how Claude Code itself works; `cs` adds no new exposure.
 - Idle refresh tokens expire after roughly four weeks of disuse. Running `cs` now and then keeps them alive.
+- A setup-token lasts a year from when it was made, which `cs` cannot see; it writes an expiry 360 days after
+  `cs add-token`. Anyone who gets the token can use the account until it expires — hand it only to users you trust.
 - Anthropic's consumer terms do not address multiple subscriptions explicitly; rotating accounts to
   work around limits is a grey area. You decide whether that is acceptable for your situation.
 - This relies on undocumented CLI behaviour (file paths, lock names, endpoints). A CLI update can break it.
@@ -222,9 +279,10 @@ python3 -I test_cs.py                    # ~2 minutes — the platform's login s
 python3 -I test_cs.py --store keychain   # the keychain path anywhere (on Linux through a stand-in for `security`)
 ```
 
-37 scenarios / 219 checks against a fake `HOME` and a fake API server (token rotation, single-use refresh
-tokens, User-Agent check, per-account reset times, rate limiting, team seats) and a stand-in for `openclaw`, plus 4 keychain
-scenarios in keychain mode (236 checks in total: the keychain next to a leftover file, the file-only fallback, long
+43 scenarios / 286 checks against a fake `HOME` and a fake API server (token rotation, single-use refresh
+tokens, User-Agent check, per-account reset times, rate limiting, team seats, setup-tokens answered on `/v1/messages`
+with rate-limit headers) and stand-ins for `openclaw` and a `CS_SHARE_CMD`, plus 4 keychain scenarios in keychain mode
+(303 checks in total: the keychain next to a leftover file, the file-only fallback, long
 items, a locked keychain). The live screen is driven on a real pty; auto-switch scenarios ramp usage over time to exercise the
 burn-rate rule; `cs keep` uses a private tmux server. Real logins are never touched: keychain runs use
 `CLAUDE_CONFIG_DIR`, so they address a test-only keychain item that is deleted afterwards. CI runs the file

@@ -17,6 +17,9 @@ When OpenClaw runs on this machine, the table also shows the ChatGPT/Codex subsc
                   and therefore change after a reset.
   cs <n|name>     Switch to that account
   cs add [email]  Log a new account in (claude auth login) and store it
+  cs add-token NAME [PLAN]
+                  Store a token from `claude setup-token` as an account (token on stdin, or typed at a hidden prompt)
+  cs share        Run CS_SHARE_CMD for the current login (token accounts only — see "token accounts" below)
   cs rm [n|name]  Remove a stored account (alone: pick it with the arrow keys; asks first, -y skips) — moved to
                   ~/.claude-accounts/removed/
   cs ls           Print the table once
@@ -52,11 +55,23 @@ How it works (verified against the Claude CLI 2.1.310 binaries — Linux x64 and
   it backs off 5 minutes (max 1 hour) for that token, and it only calls the endpoint on demand.
   → The live screen asks once a minute for the current account, every 5 minutes for idle ones, and backs
   off the same way when limited.
+
+Token accounts (cs add-token): a normal login cannot be used by two macOS users — its refresh token is single-use, so the
+first refresh would log the other one out. A `claude setup-token` token can: it is valid for a year, has scope
+user:inference only and no refresh token. The CLI runs on a login item whose claudeAiOauth holds it with refreshToken null.
+- That scope is refused by /api/oauth/usage and /api/oauth/profile (403) → cs reads a token account's limits from the
+  unified rate-limit headers of a one-token /v1/messages request (a "probe" — it spends a sliver of quota, so it is sent
+  less often: every 2 minutes for the account in use, every 15 for the others) and never sends the token to /api/oauth/*.
+- No email (no profile scope) → the account is named by the user; on a switch to it oauthAccount is removed from
+  .claude.json (the CLI then shows no email) and put back on the switch to a normal account.
+- Never refreshed (there is nothing to refresh with). The login in use is the token account whose token it holds.
+- CS_SHARE_CMD runs after every switch to a token account with that login on stdin, so it can be handed to other users.
 """
 import codecs
 import contextlib
 import datetime
 import fcntl
+import getpass
 import hashlib
 import json
 import os
@@ -138,6 +153,27 @@ AUTO_COOLDOWN = _env_s('CS_AUTO_COOLDOWN', 30, 1)  # seconds before auto-switch 
 SETTINGS_PATH = os.path.join(VAULT_DIR, 'settings.json')  # {"autoSwitch": true}
 AUTO_LOCK_PATH = os.path.join(VAULT_DIR, 'auto.lock')      # only the live screen holding this lock switches
 AUTO_LOG_PATH = os.path.join(VAULT_DIR, 'auto-switch.log')
+
+# Token accounts (cs add-token) — a `claude setup-token` token: valid for a year, scope user:inference only, no refresh token.
+# Their limits come from the rate-limit headers of a one-token request (probe), which spends a sliver of the account's quota and
+# can open its 5-hour window → probed less often than the usage API is asked: the account in use every CS_TOKEN_INTERVAL,
+# the others every CS_TOKEN_IDLE_INTERVAL. Within that time the last probe is reused (by every cs process — it is in the vault).
+TOKEN_ORG = 'setup-token'  # account key of a token account = '<name>#setup-token' (a normal key is '<email>#<org UUID>')
+TOKEN_LIVE_EVERY = _env_s('CS_TOKEN_INTERVAL', 120, 1)
+TOKEN_IDLE_EVERY = max(TOKEN_LIVE_EVERY, _env_s('CS_TOKEN_IDLE_INTERVAL', 900, 1))
+TOKEN_DAYS = 360  # expiresAt written for a token account — the token lives a year from when it was made, which cs cannot see
+PROBE_MODEL = 'claude-haiku-4-5'
+CC_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."  # OAuth tokens are only served with this system prompt
+# cs add-token PLAN → (subscriptionType, rateLimitTier) as a login of that plan carries them; plan_name and Left/Total read them
+TOKEN_PLANS = {'Max 20x': ('max', 'default_claude_max_20x'), 'Max 5x': ('max', 'default_claude_max_5x'),
+               'Team 5x': ('team', 'default_claude_max_5x'), 'Pro': ('pro', None)}
+TOKEN_NAME = re.compile(r'[A-Za-z][A-Za-z0-9._-]{0,31}')
+TOKEN_RE = re.compile(r'sk-ant-oat\d*-[A-Za-z0-9_-]+')
+RESERVED = {'add', 'login', 'add-token', 'ls', 'list', 'rm', 'remove', 'del', 'delete', 'auto', 'keep', 'help', 'share', 'codex'}
+# CS_SHARE_CMD — a command line run after every switch to a token account (and by cs share) with {"claudeAiOauth": {…}} of that
+# login on stdin and CS_SHARE_ACCOUNT=<name>, e.g. to put the same login into other macOS users' keychains. Never with a normal login.
+SHARE_CMD = (os.environ.get('CS_SHARE_CMD') or '').strip()
+SHARE_TIMEOUT = _env_s('CS_SHARE_TIMEOUT', 20, 1)
 
 CODEX_PATH = os.path.join(VAULT_DIR, 'codex.json')  # the last Codex usage seen — percentages and reset times, no tokens
 CODEX_WAIT = _env_s('CS_OPENCLAW_WAIT', 6, 0.1)     # cs ls: seconds to wait for OpenClaw before showing the last value instead
@@ -400,11 +436,14 @@ def http_json(method, url, token=None, payload=None, timeout=20):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
-        try:
-            ra = float((e.headers or {}).get('Retry-After') or '')
-        except (TypeError, ValueError):
-            ra = None
-        raise ApiError(e.code, e.read().decode('utf-8', 'replace')[:400], ra) from None
+        raise ApiError(e.code, e.read().decode('utf-8', 'replace')[:400], retry_after_of(e.headers)) from None
+
+
+def retry_after_of(headers):
+    try:
+        return float((headers or {}).get('Retry-After') or '')
+    except (TypeError, ValueError):
+        return None
 
 
 def token_fresh(oauth, margin_s=60):
@@ -416,8 +455,83 @@ def fetch_usage(token):
     return summarize(http_json('GET', API_BASE + '/api/oauth/usage', token=token, timeout=20))
 
 
+def probe(token, timeout=20):
+    """A token account's limits: one request for one output token from the smallest model, read for its rate-limit headers
+    → (HTTP status, usage summary or None). A 429 that carries them is a reading too (the account is at a limit).
+    Anything else raises ApiError — 401 = the token was revoked or has expired."""
+    body = json.dumps({'model': PROBE_MODEL, 'max_tokens': 1, 'system': CC_SYSTEM,
+                       'messages': [{'role': 'user', 'content': 'hi'}]}).encode()
+    req = urllib.request.Request(API_BASE + '/v1/messages', data=body, method='POST', headers={
+        'Authorization': 'Bearer ' + token, 'anthropic-version': '2023-06-01', 'anthropic-beta': OAUTH_BETA,
+        'Content-Type': 'application/json', 'User-Agent': USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            r.read()
+            return r.status, headers_usage(r.headers)
+    except urllib.error.HTTPError as e:
+        text = e.read().decode('utf-8', 'replace')[:400]
+        s = headers_usage(e.headers or {})
+        if e.code == 429 and s is not None:
+            return 429, s
+        raise ApiError(e.code, text, retry_after_of(e.headers)) from None
+
+
+def iso_utc(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat()
+
+
+def headers_usage(h):
+    """The unified rate-limit headers of a /v1/messages answer → the usage summary the table uses (None when there are none).
+    -utilization is a fraction (0.89 = 89 % used), -reset an epoch second, -status allowed | rejected. The 5-hour headers only
+    come while that window runs — without them nothing is used in it. Per-model windows are not reported.
+    -overage-status allowed = the account would go on into extra usage instead of stopping (cs never moves there by itself)."""
+    def window(name):
+        util, reset, state = (h.get(f'anthropic-ratelimit-unified-{name}-{x}') for x in ('utilization', 'reset', 'status'))
+        if util is None and reset is None and state is None:
+            return None
+        try:
+            used = round(float(util) * 100, 2)
+        except (TypeError, ValueError):
+            used = None
+        if state == 'rejected':
+            used = max(used or 0, 100)
+        try:
+            at = iso_utc(float(reset)) if reset else None
+        except (ValueError, OverflowError, OSError):
+            at = None
+        return [used, at]
+    wk, ses = window('7d'), window('5h')
+    if wk is None and ses is None:
+        return None
+    return {'session': ses or [0, None], 'weekly': wk, 'scoped': [],
+            'extra': h.get('anthropic-ratelimit-unified-overage-status') in ('allowed', 'allowed_warning')}
+
+
 # ── vault ─────────────────────────────────────────────────────────────
 # Account key = '<email>#<organization UUID>'. Older vault files (no org field) derive it from oauthAccount.organizationUuid.
+# A token account (cs add-token) has no email — the profile API refuses its scope — so it is stored under the name it was
+# given: {"kind": "token", "name": …, "claudeAiOauth": {…, "refreshToken": null}} in token-<name>.json, key '<name>#setup-token'.
+
+def is_token(e):
+    return e.get('kind') == 'token'
+
+
+def token_key(k):
+    return bool(k) and k.endswith('#' + TOKEN_ORG)
+
+
+def who(e):
+    """The email of a login · 'setup-token' for a token account."""
+    return 'setup-token' if is_token(e) else e['email']
+
+
+def valid_entry(e):
+    if not isinstance(e, dict) or not isinstance(e.get('claudeAiOauth'), dict):
+        return False
+    if is_token(e):
+        return bool(TOKEN_NAME.fullmatch(str(e.get('name') or ''))) and bool(e['claudeAiOauth'].get('accessToken'))
+    return bool(e.get('email'))
+
 
 def org_of(e):
     return e.get('org') or (e.get('oauthAccount') or {}).get('organizationUuid') or ''
@@ -433,7 +547,7 @@ def split_key(key):
 
 
 def ekey(e):
-    return mkkey(e['email'], org_of(e))
+    return mkkey(e['name'], TOKEN_ORG) if is_token(e) else mkkey(e['email'], org_of(e))
 
 
 def find_entry(entries, key):
@@ -456,8 +570,11 @@ def plan_kind(e):
 
 
 def sort_entries(entries):
-    """Vault order: personal subscriptions (by email) first, team seats after. The table re-sorts by reset (order_by_reset)."""
-    entries.sort(key=lambda e: (1 if plan_kind(e) else 0, e['email'], org_name(e), org_of(e)))
+    """Vault order: token accounts (by name) first — when a token and a login of the same Claude account have the same reset,
+    the one that can be shared goes first — then personal subscriptions (by email), team seats last.
+    The table re-sorts by reset (order_by_reset)."""
+    entries.sort(key=lambda e: (0, e['name'].lower(), '', '') if is_token(e)
+                 else (2 if plan_kind(e) else 1, e['email'], org_name(e), org_of(e)))
 
 
 def new_entry_path(email, org):
@@ -484,7 +601,7 @@ def load_entries():
                 e = json.load(f)
         except (OSError, ValueError):
             continue
-        if not (isinstance(e, dict) and e.get('email') and isinstance(e.get('claudeAiOauth'), dict)):
+        if not valid_entry(e):
             continue
         e['_path'] = path
         k = ekey(e)
@@ -497,7 +614,8 @@ def load_entries():
 
 def save_entry(e):
     if not e.get('_path'):
-        e['_path'] = new_entry_path(e['email'], org_of(e))
+        e['_path'] = (os.path.join(ACCOUNTS_DIR, f'token-{e["name"]}.json') if is_token(e)
+                      else new_entry_path(e['email'], org_of(e)))
     data = {k: v for k, v in e.items() if k not in TRANSIENT}
     write_json(e['_path'], data, mode=0o600, indent=2, newline=True)
 
@@ -505,8 +623,10 @@ def save_entry(e):
 def labels_for(entries):
     """→ {account key: label}. first.jay@example.com → jay; a team seat of the same email → jay-team.
     Clashing labels fall back to the whole local part, then to the full email. Two team seats of one email get
-    the first 4 characters of the organization UUID appended."""
-    emails = sorted({e['email'] for e in entries})
+    the first 4 characters of the organization UUID appended. A token account is called by its name (+ -token when a
+    login already has that label)."""
+    plain = [e for e in entries if not is_token(e)]
+    emails = sorted({e['email'] for e in plain})
     short = {}
     for em in emails:
         local = em.split('@')[0]
@@ -517,7 +637,7 @@ def labels_for(entries):
         names = {em: em for em in emails}
     out = {}
     for em in emails:
-        group = [e for e in entries if e['email'] == em]
+        group = [e for e in plain if e['email'] == em]
         labs = {ekey(e): names[em] + (f'-{plan_kind(e)}' if plan_kind(e) else '') for e in group}
         counts = list(labs.values())
         for e in group:
@@ -525,7 +645,15 @@ def labels_for(entries):
                 labs[ekey(e)] += '-' + (re.sub(r'[^A-Za-z0-9]', '', org_of(e))[:4] or 'x')
         out.update(labs)
     if len(set(out.values())) < len(out):
-        out = {ekey(e): ekey(e) for e in entries}
+        out = {ekey(e): ekey(e) for e in plain}
+    taken = {v.lower() for v in out.values()}
+    for e in entries:
+        if is_token(e):
+            lab = e['name'] if e['name'].lower() not in taken else e['name'] + '-token'
+            if lab.lower() in taken:
+                lab = ekey(e)
+            out[ekey(e)] = lab
+            taken.add(lab.lower())
     return out
 
 
@@ -556,7 +684,7 @@ def resolve_key(email, org, entries):
 def identify(oauth, acct, entries):
     """Which account (email + organization) is the current login? → (key, verified, profile).
     Verified when the token matches a vault entry or the profile API confirms it; otherwise taken from the
-    config file and marked unverified."""
+    config file and marked unverified. A token account is recognised by its token only."""
     rt, at = oauth.get('refreshToken'), oauth.get('accessToken')
     if not rt and not at:
         return None, False, None
@@ -564,6 +692,10 @@ def identify(oauth, acct, entries):
         v = e['claudeAiOauth']
         if (rt and v.get('refreshToken') == rt) or (at and v.get('accessToken') == at):
             return ekey(e), True, None
+    if not rt:
+        # a setup-token that is not in the vault: the profile API refuses its scope, and the config file still names
+        # whichever account was logged in before → unknown
+        return None, False, None
     if at and token_fresh(oauth):
         try:
             prof = http_json('GET', API_BASE + '/api/oauth/profile', token=at, timeout=15)
@@ -590,8 +722,9 @@ def account_from_profile(prof):
 
 def capture(entries, oauth, acct, key, verified, prof):
     """Store the current login in the vault. An unverified identity never overwrites an entry that holds a different
-    token, and an unverified login with an unknown organization never creates a new entry."""
-    if not key or not oauth.get('refreshToken'):
+    token, and an unverified login with an unknown organization never creates a new entry. A token account is never
+    captured — cs add-token stores it, and its token never changes."""
+    if not key or not oauth.get('refreshToken') or token_key(key):
         return None
     email, org = split_key(key)
     e = find_entry(entries, key)
@@ -635,6 +768,8 @@ def backup_live(cred, acct):
 def refresh_entry(e, live_oauth):
     """Refresh an idle account's token only. The rotated refresh token is saved as soon as it arrives."""
     v = e['claudeAiOauth']
+    if is_token(e) or not v.get('refreshToken'):
+        raise CsError('cs never refreshes a token account (it has no refresh token)')  # safety net — reaching this is a bug
     if live_oauth.get('refreshToken') and v.get('refreshToken') == live_oauth.get('refreshToken'):
         raise CsError('cs never refreshes the login that is in use')  # safety net — reaching this is a bug
     payload = {'grant_type': 'refresh_token', 'refresh_token': v['refreshToken'],
@@ -691,11 +826,57 @@ def summarize(u):
 
 
 EXPIRED = 'login expired → cs add to sign in again'
+TOKEN_DEAD = 'token expired or revoked → claude setup-token, then cs add-token again'
+DEAD = (EXPIRED, TOKEN_DEAD)  # results that stay until the user signs in again: no last value shown, no quick retry
 REFRESH_PENDING = 'token refresh pending — refreshed on the next claude request'
 
 
-def fetch_status(e, live_key, live_oauth, may_refresh):
-    """Usage of one account → {'usage'|'error'|'note'}. The account in use is never refreshed."""
+def token_reading_fresh(e, max_age, now_s):
+    """Does a token account's last probe still count? Younger than max_age, and no reset since (a reset refills that window)."""
+    s, at = e.get('lastUsage'), (e.get('lastUsageAt') or 0) / 1000
+    if not s or not 0 <= now_s - at < max_age:
+        return False
+    return not any(lim and at < (reset_ts(lim[1]) or 0) <= now_s for lim in (s.get('session'), s.get('weekly')))
+
+
+def token_status(e, is_live, max_age=None):
+    """Usage of a token account → like fetch_status, plus 'at' = when it was probed. Each probe spends a sliver of the account's
+    quota, so the last one is reused while it is younger than max_age (default: CS_TOKEN_INTERVAL for the account in use,
+    CS_TOKEN_IDLE_INTERVAL for the others). Never refreshed, never sent to /api/oauth/*."""
+    v = e['claudeAiOauth']
+    if (e.get('dead') or not token_fresh(v, 0)) and not is_live:
+        return {'error': TOKEN_DEAD}
+    now = time.time()
+    if max_age is None:
+        max_age = TOKEN_LIVE_EVERY if is_live else TOKEN_IDLE_EVERY
+    if token_reading_fresh(e, max_age, now):
+        return {'usage': e['lastUsage'], 'at': e['lastUsageAt'] / 1000}
+    try:
+        _, s = probe(v['accessToken'])
+    except ApiError as err:
+        if err.status == 401:
+            if not e.get('dead'):
+                e['dead'] = 'unauthorized'
+                save_entry(e)
+            return {'error': TOKEN_DEAD}
+        if err.status == 429:
+            return {'error': 'rate limited — retrying later', 'limited': True, 'retry_after': err.retry_after}
+        return {'error': f'probe failed ({err})'}
+    except (OSError, ValueError) as err:
+        return {'error': f'probe failed ({type(err).__name__})'}
+    if s is None:
+        return {'error': 'probe failed (no rate-limit headers in the answer)'}
+    e['lastUsage'], e['lastUsageAt'] = s, now_ms()
+    e.pop('dead', None)
+    save_entry(e)
+    return {'usage': s, 'at': e['lastUsageAt'] / 1000}
+
+
+def fetch_status(e, live_key, live_oauth, may_refresh, token_age=None):
+    """Usage of one account → {'usage'|'error'|'note'}. The account in use is never refreshed.
+    A token account is probed instead (token_status; token_age = how old its last probe may be)."""
+    if is_token(e):
+        return token_status(e, ekey(e) == live_key, token_age)
     is_live = ekey(e) == live_key or bool(
         live_oauth.get('refreshToken') and e['claudeAiOauth'].get('refreshToken') == live_oauth.get('refreshToken'))
     v = live_oauth if (is_live and live_oauth.get('accessToken')) else e['claudeAiOauth']
@@ -1018,7 +1199,7 @@ def usage_of(e, results=None):
         r = results.get(ekey(e)) or {}
         if r.get('usage'):
             return r['usage']
-        if r.get('error') == EXPIRED:
+        if r.get('error') in DEAD:
             return None
     elif e.get('dead'):
         return None
@@ -1070,17 +1251,22 @@ def tier_mult(e):
 
 def plan_name(e, short=False):
     """Max 20x · Team 5x · <org> (team seats show the seat multiplier and organization — percentages are relative to each
-    account's own limit). short = narrow terminal — drops the organization name."""
+    account's own limit) · Max 20x · token (a token account). short = narrow terminal — drops the organization name and 'token'."""
     v = e['claudeAiOauth']
     kind = plan_kind(e)
     mult = tier_mult(e)
-    if kind:
+    if is_token(e):
+        org = '' if short else 'token'
+    else:
         org = '' if short else clip(org_name(e), 14)
+    if kind:
         return ('Team' if kind == 'team' else 'Enterprise') + (f' {mult}x' if mult else '') + (f' · {org}' if org else '')
     if mult:
-        return f'Max {mult}x'
-    sub = v.get('subscriptionType') or ''
-    return sub.capitalize() if sub else '-'
+        name = f'Max {mult}x'
+    else:
+        sub = v.get('subscriptionType') or ''
+        name = sub.capitalize() if sub else '-'
+    return name + (f' · {org}' if is_token(e) and org else '')
 
 
 def week_cap(e):
@@ -1127,7 +1313,7 @@ def shown_rows(entries, results):
     for e in entries:
         r = results.get(ekey(e)) or {}
         s, tail = r.get('usage'), ''
-        if s is None and e.get('lastUsage') and r.get('error') != EXPIRED:
+        if s is None and e.get('lastUsage') and r.get('error') not in DEAD:
             s = e['lastUsage']
             mins = max(0, (now_ms() - (e.get('lastUsageAt') or now_ms())) // 60000)
             why = r.get('error') or r.get('note')
@@ -1149,8 +1335,10 @@ def ago(sec):
 def table_lines(entries, live_key, verified, results, logged_in=True, *, pointer=False, cursor=None,
                 ages=None, compact=False, per_model=True, now_s=None, split=False, codex=None, cols=10 ** 4):
     """Table + notes → list of lines. Keeps the entries order — row number = that order.
+    logged_in = 'token' when the current login is a setup-token that is not in the vault.
     The live screen (pointer) adds a ❯ column, inverts the cursor row (account key) and fills the 'Fetched' column from
-    ages (key → seconds since fetched). 'Left/Total' = weekly limits on the shared scale (one 20x week = 100) + a Total row.
+    ages (key → seconds since fetched; without it, a token account's reused probe says how old it is).
+    'Left/Total' = weekly limits on the shared scale (one 20x week = 100) + a Total row.
     codex (codex_view) = one more row under them, without a number: cs shows that subscription but cannot switch it. Its remark is
     always there, so unlike the other trailing notes it is shortened or left out when it would wrap at cols.
     compact = narrow terminal — drops Fetched, weekday/time of the weekly reset and team organization names, and shortens
@@ -1209,6 +1397,8 @@ def table_lines(entries, live_key, verified, results, logged_in=True, *, pointer
             a = amounts[k]
             cells += limit_cells(k, s, '?' if a is None else pad(amount_text(a[0]), 3, True) + sep + amount_text(a[1]),
                                  ages.get(k) if show_age and r.get('usage') else None)
+            if ages is None and r.get('at') and s is r.get('usage') and now_s - r['at'] >= 60:
+                tail += c(f'  (probed {int((now_s - r["at"]) // 60)}m ago)', '2')  # a token account's last probe, reused
             if s.get('extra'):
                 tail += c('  ⚠extra' if compact else '  ⚠ extra usage', '1;33')
         else:
@@ -1256,6 +1446,8 @@ def table_lines(entries, live_key, verified, results, logged_in=True, *, pointer
     if find_entry(entries, live_key) is not None:
         note = '' if verified else ' (from the config file · not verified)'
         lines.append(c(f'▶ current login{note} — every claude process on this machine runs on it.', '2'))
+    elif logged_in == 'token':
+        lines.append(c('The current login is a setup-token that is not stored here (cs add-token stores one) — a switch backs it up first.', '33'))
     elif logged_in:
         lines.append(c('Could not verify which account is logged in — switching is disabled. Try again shortly.', '33'))
     else:
@@ -1337,21 +1529,25 @@ def prepare():
     return entries, oauth, key, verified
 
 
-def collect(keys=None):
-    """Vault + current login + usage fetch (only `keys` when given) → sorted by reset.
-    → (entries, current oauth, current account key, verified, {key: fetch result}, logged in?)"""
+def collect(keys=None, token_age=None):
+    """Vault + current login + usage fetch (only `keys` when given) → sorted by reset. token_age = how old a token account's last
+    probe may be to be used again (default: its CS_TOKEN_* interval).
+    → (entries, current oauth, current account key, verified, {key: fetch result}, logged in? ('token' = an unknown setup-token))"""
     entries, oauth, key, verified = prepare()
     results = {}
     todo = [e for e in entries if keys is None or ekey(e) in keys]
     with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = {ekey(e): pool.submit(fetch_status, e, key, oauth, verified) for e in todo}
+        futs = {ekey(e): pool.submit(fetch_status, e, key, oauth, verified, token_age) for e in todo}
         for k, f in futs.items():
             try:
                 results[k] = f.result()
             except Exception as err:  # one failing account must not take the table down
                 results[k] = {'error': f'fetch failed ({type(err).__name__})'}
     order_by_reset(entries, results)
-    return entries, oauth, key, verified, results, bool(oauth.get('refreshToken') or oauth.get('accessToken'))
+    logged_in = bool(oauth.get('refreshToken') or oauth.get('accessToken'))
+    if logged_in and not oauth.get('refreshToken') and find_entry(entries, key) is None:
+        logged_in = 'token'
+    return entries, oauth, key, verified, results, logged_in
 
 
 def status(show=True):
@@ -1385,8 +1581,8 @@ def pick(entries, arg):
             return e
     if a == CODEX and openclaw_bin():
         raise CsError('codex is only shown, not switched — it is the ChatGPT account OpenClaw runs its agents on, and OpenClaw picks it')
-    for match in (lambda e: e['email'].lower() == a,
-                  lambda e: a and (a in e['email'].lower() or a in labs[ekey(e)].lower())):
+    for match in (lambda e: not is_token(e) and e['email'].lower() == a,
+                  lambda e: a and ((not is_token(e) and a in e['email'].lower()) or a in labs[ekey(e)].lower())):
         hits = [e for e in entries if match(e)]
         if len(hits) == 1:
             return hits[0]
@@ -1397,25 +1593,91 @@ def pick(entries, arg):
 
 
 def relogin_hint(e):
+    if is_token(e):
+        return f'make a new one with claude setup-token and store it with cs add-token {e["name"]}'
     h = f'sign in again with cs add {e["email"]}'
     if plan_kind(e):
         h += f' (choose {org_name(e) or "the team"} when the browser asks for an organization)'
     return h
 
 
+def share_login(name, token, say):
+    """CS_SHARE_CMD: run it with the login in use as {"claudeAiOauth": {…}} on stdin and CS_SHARE_ACCOUNT=<name>, so it can hand
+    that login to other users. Only ever a token account's login: a normal login's refresh token is single-use, and a copy
+    used elsewhere would log both out. A failure (exit code ≠ 0, no answer within CS_SHARE_TIMEOUT) is shown and logged.
+    → True done · False failed · None no CS_SHARE_CMD."""
+    if not SHARE_CMD:
+        return None
+    _, _, oauth, _, _ = read_live()  # what was actually written — and proof that it is the token, not a normal login
+    why = None
+    if oauth.get('refreshToken') or not token or oauth.get('accessToken') != token:
+        why = 'the login in use is no longer that token'
+    else:
+        data = json.dumps({'claudeAiOauth': oauth}, separators=(',', ':')).encode()
+        try:  # its own session, so a timeout ends everything it started
+            p = subprocess.Popen(SHARE_CMD, shell=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                 env=dict(os.environ, CS_SHARE_ACCOUNT=name), start_new_session=True)
+        except OSError as err:
+            why = f'did not start: {err.strerror or type(err).__name__}'
+        else:
+            try:
+                _, err = p.communicate(data, timeout=SHARE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    os.killpg(p.pid, signal.SIGKILL)
+                p.communicate()
+                why = f'no answer within {SHARE_TIMEOUT:g}s — stopped'
+            else:
+                if p.returncode != 0:
+                    last = next((ln.strip() for ln in reversed(err.decode('utf-8', 'replace').splitlines()) if ln.strip()), '')
+                    last = clip(last.replace(token, '<token>'), 100)  # its own error text, never the token
+                    why = f'exit {p.returncode}' + (f': {last}' if last else '')
+    if why:
+        say(c(f'  ⚠ CS_SHARE_CMD failed for {name} ({why}) — the other users were not moved', '1;33'))
+        auto_log_append(f'share hook failed for {name} ({why})')
+        return False
+    say(c(f'  CS_SHARE_CMD handed {name} to the other users', '2'))
+    return True
+
+
+def set_config_account(acct):
+    """oauthAccount in .claude.json → acct, or removed when None (a token account: the CLI then shows no email — it cannot
+    look one up with that token's scope). The caller holds the config lock."""
+    try:
+        craw, cfg = read_json_retry(CONFIG_PATH)
+    except FileNotFoundError:
+        if acct is None:
+            return  # nothing to remove
+        raise
+    if not isinstance(cfg, dict):
+        raise ValueError('.claude.json is not a JSON object')
+    if acct is None:
+        if 'oauthAccount' not in cfg:
+            return
+        del cfg['oauthAccount']
+    else:
+        cfg['oauthAccount'] = acct
+    write_json(CONFIG_PATH, cfg, mode=os.stat(CONFIG_PATH).st_mode & 0o777,
+               indent=2 if '\n' in craw else None, newline=craw.endswith('\n'))
+
+
 def switch(entries, live_oauth, live_key, target, say=print, show_usage=True):
-    """Swap the login file to `target`. Messages go through `say` (the live screen collects them in its message area)."""
+    """Swap the login file to `target`. Messages go through `say` (the live screen collects them in its message area).
+    A token account replaces claudeAiOauth like any login, removes oauthAccount from .claude.json and then runs CS_SHARE_CMD."""
     labs = labels_for(entries)
     tk = ekey(target)
     name = labs[tk]
+    token = is_token(target)
     if tk == live_key:
         say(f'already using {name}.')
         return 0
     if live_oauth.get('refreshToken') and find_entry(entries, live_key) is None:
         raise CsError('could not verify which account is logged in, so nothing was changed — try again shortly')
+    if token and (target.get('dead') or not token_fresh(target['claudeAiOauth'], 0)):
+        raise CsError(f'the {name} token has expired or was revoked — {relogin_hint(target)}')
     if target.get('dead'):
         raise CsError(f'the {name} login has expired — {relogin_hint(target)}')
-    if (target['claudeAiOauth'].get('expiresAt') or 0) - now_ms() < 30 * 60 * 1000:
+    if not token and (target['claudeAiOauth'].get('expiresAt') or 0) - now_ms() < 30 * 60 * 1000:
         try:
             refresh_entry(target, live_oauth)  # idle account — safe to refresh
         except Dead:
@@ -1442,18 +1704,25 @@ def switch(entries, live_oauth, live_key, target, say=print, show_usage=True):
         new_cred['claudeAiOauth'] = dict(target['claudeAiOauth'])
         with claude_lock(STORAGE_LOCK, 15, 'Claude is saving its login right now — try again in a few seconds'):
             write_cred(raw, new_cred, src)
-        if target.get('oauthAccount'):
+        if token or target.get('oauthAccount'):
             try:
                 with claude_lock(CONFIG_LOCK, 10, 'Claude is saving its config', wait_s=min(10, LOCK_WAIT_S)):
-                    craw, cfg = read_json_retry(CONFIG_PATH)
-                    cfg['oauthAccount'] = target['oauthAccount']
-                    write_json(CONFIG_PATH, cfg, mode=os.stat(CONFIG_PATH).st_mode & 0o777,
-                               indent=2 if '\n' in craw else None, newline=craw.endswith('\n'))
+                    set_config_account(None if token else target['oauthAccount'])
             except (CsError, OSError, ValueError) as err:
                 cfg_note = f' (the account name shown inside claude was not updated: {err} — harmless)'
     dt = time.monotonic() - t0
     say(c(f'✓ switched to {name} ({dt:.1f}s)', '1;32') + cfg_note)
-    if show_usage:
+    if token:
+        share_login(name, target['claudeAiOauth']['accessToken'], say)
+    elif SHARE_CMD:
+        say(c(f'  ⚠ CS_SHARE_CMD was not run: {name} is a normal login, whose refresh token is single-use and cannot be shared '
+              '— the other users stay on the login they have.', '33'))
+    if show_usage and token:
+        s = target.get('lastUsage')
+        if s:
+            age = max(0, time.time() - (target.get('lastUsageAt') or 0) / 1000)
+            say('  ' + usage_line(s) + (c(f'  (probed {ago(age)})', '2') if age >= 10 else ''))
+    elif show_usage:
         try:
             say('  ' + usage_line(fetch_usage(target['claudeAiOauth']['accessToken'])))
         except (ApiError, OSError, ValueError):
@@ -1504,6 +1773,128 @@ def add(email_hint=None):
     return 0
 
 
+def token_plan(text):
+    """'Max 20x' · 'max20x' · '20x' · 'Max 5x' · 'Team 5x' · 'team' · 'Pro' → (subscriptionType, rateLimitTier or None)."""
+    t = re.sub(r'[\s_-]', '', text.lower())
+    t = {'20x': 'max20x', '5x': 'max5x', 'team': 'team5x'}.get(t, t)
+    for name, v in TOKEN_PLANS.items():
+        if name.lower().replace(' ', '') == t:
+            return v
+    raise CsError(f'unknown plan "{text}" — one of: ' + ' · '.join(TOKEN_PLANS))
+
+
+def read_token():
+    """The token from stdin when it is piped in, else from a prompt that does not echo. Taken out of whatever surrounds it
+    (claude setup-token's message, an export line); never printed."""
+    if sys.stdin.isatty():
+        try:
+            text = getpass.getpass('Paste the token claude setup-token printed (input is hidden): ')
+        except EOFError:
+            text = ''
+    else:
+        text = sys.stdin.read(65536)
+    found = sorted(set(TOKEN_RE.findall(text)))
+    if len(found) == 1:
+        return found[0]
+    if found:
+        raise CsError(f'the input holds {len(found)} different tokens — give one')
+    words = text.split()
+    if len(words) == 1 and re.fullmatch(r'[A-Za-z0-9._~+/=-]{20,}', words[0]):
+        return words[0]  # not the usual sk-ant-oat01-… shape — the probe decides
+    raise CsError('no token found in the input — give the sk-ant-oat01-… token claude setup-token printed')
+
+
+def add_token(args):
+    """cs add-token NAME [PLAN] — store a token from `claude setup-token` as an account. It is checked with one probe (401 = refused;
+    a 429 means valid but limited) and saved as a token account (600, like every vault file). The probe's weekly reset is compared
+    with the other accounts': the same reset is probably the same Claude account, whose quota the table would then count twice."""
+    if not args or args[0].startswith('-'):
+        raise CsError('usage: cs add-token NAME [PLAN] — the token from claude setup-token comes from stdin or a hidden prompt; '
+                      'PLAN: ' + ' · '.join(TOKEN_PLANS) + ' (default Max 20x)')
+    name, plan = args[0], ' '.join(args[1:]) or 'Max 20x'
+    if not TOKEN_NAME.fullmatch(name):
+        raise CsError(f'"{clip(name, 40)}" cannot be an account name — letters, digits and . _ -, starting with a letter, up to 32')
+    if name.lower() in RESERVED:
+        raise CsError(f'"{name}" is a cs command — pick another name')
+    sub, tier = token_plan(plan)
+    token = read_token()  # before the vault lock: a prompt may wait a while
+    with vault_lock():
+        entries, live_oauth, live, _ = prepare()
+        labs = labels_for(entries)
+        same = next((e for e in entries if is_token(e) and e['name'].lower() == name.lower()), None)
+        clash = next((labs[ekey(e)] for e in entries if not is_token(e) and labs[ekey(e)].lower() == name.lower()), None)
+        if clash:
+            raise CsError(f'{clash} is already the name of a stored login — pick another name')
+        dup = next((e for e in entries if e['claudeAiOauth'].get('accessToken') == token), None)
+        if dup is not None and dup is not same:
+            raise CsError(f'this token is already stored as {labs[ekey(dup)]}')
+        try:
+            _, s = probe(token)
+        except ApiError as err:
+            if err.status == 401:
+                raise CsError('the token was not accepted (HTTP 401 — revoked, expired or mistyped) — nothing stored') from None
+            if err.status != 429:
+                raise CsError(f'could not check the token ({err}) — nothing stored') from None
+            s = None  # rate limited before it could say more — the token itself was accepted
+        except (OSError, ValueError) as err:
+            raise CsError(f'could not check the token ({type(err).__name__}) — nothing stored') from None
+        t = now_ms()
+        oauth = {'accessToken': token, 'refreshToken': None, 'expiresAt': t + TOKEN_DAYS * 86400000,
+                 'scopes': ['user:inference'], 'subscriptionType': sub}
+        if tier:
+            oauth['rateLimitTier'] = tier
+        e = same if same is not None else {}
+        was_live = same is not None and ekey(same) == live
+        for k in ('dead', 'lastUsage', 'lastUsageAt', 'email', 'org', 'oauthAccount'):
+            e.pop(k, None)
+        e.update(kind='token', name=name, claudeAiOauth=oauth, savedAt=t)
+        if s is not None:
+            e['lastUsage'], e['lastUsageAt'] = s, t
+        save_entry(e)
+        if same is None:
+            entries.append(e)
+        labs = labels_for(entries)
+        wk = (s or {}).get('weekly')
+        twins = []
+        mine = reset_ts(wk[1]) if wk else None
+        if mine and mine > time.time():
+            for o in entries:
+                owk = (o.get('lastUsage') or {}).get('weekly') if o is not e else None
+                theirs = reset_ts(owk[1]) if owk else None
+                if theirs and abs(theirs - mine) < 60:
+                    twins.append(labs[ekey(o)])
+    print(c(f'✓ {"replaced the token of" if same is not None else "stored"} {labs[ekey(e)]} ({plan_name(e)})', '1;32')
+          + c(' — never refreshed; its limits come from a one-token request every '
+              f'{span(TOKEN_LIVE_EVERY)} while in use, every {span(TOKEN_IDLE_EVERY)} otherwise', '2'))
+    if s:
+        print('  ' + usage_line(s))
+    if twins:
+        print(c(f'⚠ its weekly reset ({wd_hm(mine)}) is the same as {" · ".join(twins)} — probably the same Claude account: the table '
+                'then counts its quota twice, and auto-switch gains nothing by moving between them', '33'))
+    if was_live:
+        print(c(f'  the login in use still holds the old token — cs {labs[ekey(e)]} puts the new one in place', '33'))
+    else:
+        print(c(f'  switch to it with cs {labs[ekey(e)]}' + (' — CS_SHARE_CMD then hands it to the other users' if SHARE_CMD else ''), '2'))
+    return 0
+
+
+def share_cmd():
+    """cs share — run CS_SHARE_CMD for the login in use again (a token account only)."""
+    if not SHARE_CMD:
+        raise CsError('CS_SHARE_CMD is not set — it is the command that hands a token account\'s login to other users (see cs help)')
+    entries, oauth, live, _ = prepare()
+    e = find_entry(entries, live)
+    if not (oauth.get('accessToken') or oauth.get('refreshToken')):
+        raise CsError('logged out — there is no login to share')
+    if oauth.get('refreshToken'):
+        name = f' ({labels_for(entries)[live]})' if e is not None else ''
+        raise CsError(f'the login in use{name} is a normal login — its refresh token is single-use, so it cannot be shared. '
+                      'Switch to a token account first (cs add-token adds one)')
+    if e is None or not is_token(e):
+        raise CsError('the login in use is a setup-token that is not stored here — store it with cs add-token, then run cs share')
+    return 0 if share_login(labels_for(entries)[live], e['claudeAiOauth']['accessToken'], print) else 1
+
+
 def account_files(key):
     """Every vault file of one account (an older duplicate would bring a removed account back)."""
     paths = []
@@ -1516,12 +1907,14 @@ def account_files(key):
                 e = json.load(f)
         except (OSError, ValueError):
             continue
-        if isinstance(e, dict) and e.get('email') and isinstance(e.get('claudeAiOauth'), dict) and ekey(e) == key:
+        if valid_entry(e) and ekey(e) == key:
             paths.append(path)
     return paths
 
 
 def account_desc(e, labs):
+    if is_token(e):
+        return f'{labs[ekey(e)]} (setup-token · {plan_name(e, True)})'
     return f'{labs[ekey(e)]} ({e["email"]} · {plan_name(e)}' + (f' · {org_name(e)}' if plan_kind(e) else '') + ')'
 
 
@@ -1538,14 +1931,14 @@ def pick_screen(entries, live_key, title):
     fd_in, fd_out = sys.stdin.fileno(), sys.stdout.fileno()
     scr = Screen(fd_in, fd_out)
     name_w = max(dwidth(labs[k]) for k in keys)
-    mail_w = max(dwidth(e['email']) for e in entries)
+    mail_w = max(dwidth(who(e)) for e in entries)
     try:
         scr.enter()
         while True:
             out = [c(title, '1'), c('↑↓ (or digits) select · Enter choose · q / Esc cancel', '2'), '']
             for i, e in enumerate(entries, 1):
                 k = ekey(e)
-                line = f'{"❯" if k == cur else " "} {i:>2}  {pad(labs[k], name_w)}  {pad(e["email"], mail_w)}  {plan_name(e)}'
+                line = f'{"❯" if k == cur else " "} {i:>2}  {pad(labs[k], name_w)}  {pad(who(e), mail_w)}  {plan_name(e)}'
                 if k == live_key:
                     line = c(line + '  ▶ in use (cannot be removed)', '2')
                 elif k == cur:
@@ -1652,8 +2045,12 @@ def remove(args):
     print(c(f'✓ removed {desc}', '1;32'))
     for dest in moved:
         print(c(f'  moved to {dest}', '2'))
-    print(c('  the login itself is still valid — to bring it back, move the file back into '
-            f'{ACCOUNTS_DIR}/ or run cs add {target["email"]}.', '2'))
+    if is_token(target):
+        print(c('  the token itself is still valid — to bring it back, move the file back into '
+                f'{ACCOUNTS_DIR}/ or run cs add-token {name} with it again.', '2'))
+    else:
+        print(c('  the login itself is still valid — to bring it back, move the file back into '
+                f'{ACCOUNTS_DIR}/ or run cs add {target["email"]}.', '2'))
     return 0
 
 
@@ -1685,10 +2082,17 @@ def set_auto(on):
 WINDOWS = (('5-hour', 'session'), ('weekly', 'weekly'))
 
 
-def need_switch(s, rates, now_s):
+def check_every(k):
+    """Seconds between two checks of the account in use — a token account is probed less often than the usage API is asked."""
+    return TOKEN_LIVE_EVERY if token_key(k) else LIVE_EVERY
+
+
+def need_switch(s, rates, now_s, every=None):
     """Should the current account be left? → reason text (None when not).
     True when either window has ≤ AUTO_FLOOR % left, or when rates (window → % used per second) say it hits 0 before the
-    next check. Per-model weekly limits (e.g. Fable) are ignored — they only block that model, the default model keeps working."""
+    next check (every = seconds until then, default LIVE_EVERY). Per-model weekly limits (e.g. Fable) are ignored — they only
+    block that model, the default model keeps working."""
+    every = LIVE_EVERY if every is None else every
     for name, field in WINDOWS:
         lim = s.get(field)
         if not lim or lim[0] is None:
@@ -1700,7 +2104,7 @@ def need_switch(s, rates, now_s):
         if left <= AUTO_FLOOR:
             return f'{name} {left}% left'
         rate = (rates or {}).get(field)
-        if rate and left <= rate * (LIVE_EVERY * 1.5 + 5):
+        if rate and left <= rate * (every * 1.5 + 5):
             per_min = rate * 60
             speed = f'{per_min:.0f}' if per_min >= 10 else f'{per_min:.1f}'
             return f'{name} {left}% left · draining {speed}%/min'
@@ -1737,7 +2141,7 @@ def auto_preferred(entries, results, live_key, rates, now_s):
         k = ekey(e)
         if k == live_key:
             s = (results.get(k) or {}).get('usage')
-            if s and not need_switch(s, rates, now_s):
+            if s and not need_switch(s, rates, now_s, check_every(k)):
                 return e
             continue
         if auto_candidate(k, results, now_s):
@@ -2001,9 +2405,10 @@ class Worker(threading.Thread):
     def auto(self, job):
         """Auto-switch — re-fetch every account first, then decide again on fresh numbers:
         leave a draining account for the first candidate, or move onto the first-in-line account when it is not the
-        current one. Nothing happens when the screen's numbers were stale or another cs switched meanwhile."""
+        current one. Nothing happens when the screen's numbers were stale or another cs switched meanwhile.
+        A token account's last probe counts as fresh here when it is no older than the current account's (CS_TOKEN_INTERVAL)."""
         _, seen_live, rates = job
-        entries, oauth, live, verified, results, logged_in = snap = collect()
+        entries, oauth, live, verified, results, logged_in = snap = collect(token_age=TOKEN_LIVE_EVERY)
         now = time.time()
         if not live or find_entry(entries, live) is None:
             return ('fetched', job, snap, now, [], {'skip': True})
@@ -2011,7 +2416,7 @@ class Worker(threading.Thread):
         if not s:
             return ('fetched', job, snap, now, [], {'skip': True})
         labs = labels_for(entries)
-        why = need_switch(s, rates if live == seen_live else None, now)
+        why = need_switch(s, rates if live == seen_live else None, now, check_every(live))
         if why:
             target = auto_target(entries, results, live, now)
             if target is None:
@@ -2119,10 +2524,13 @@ class Watch:
             self.msgs = [c('Auto-switch on', '1;32') + ' — another cs screen is already in charge; this one only watches.']
 
     def note_sample(self, k, s, t):
-        """Collect the current account's values only — to measure its burn rate. Starts over when the current account changes."""
+        """Collect the current account's values only — to measure its burn rate. Starts over when the current account changes.
+        t = when the values were read: a token account's reused probe keeps its own time and is not counted twice."""
         if not k or not s:
             return
-        keep = max(5 * LIVE_EVERY, 30)
+        if self.hist and self.hist[-1][1] == k and t <= self.hist[-1][0]:
+            return
+        keep = max(5 * check_every(k), 30)
         self.hist = [h for h in self.hist if h[1] == k and t - h[0] <= keep]
         self.hist.append((t, k, (s.get('session') or [None])[0], (s.get('weekly') or [None])[0]))
 
@@ -2146,7 +2554,7 @@ class Watch:
                     break  # earlier values are from before a reset
                 prev = v
                 dt = last[0] - h[0]
-                if dt >= 0.8 * LIVE_EVERY:  # percentages are integers — two values too close together only produce noise
+                if dt >= 0.8 * check_every(k):  # percentages are integers — two values too close together only produce noise
                     best = max(best, (cur - v) / dt)
             if best > 0:
                 out[field] = best
@@ -2156,9 +2564,10 @@ class Watch:
         """"Should the current account be left?" judged from this screen's numbers — only when they are fresh."""
         k = self.live
         s = (self.results.get(k) or {}).get('usage') if k else None
-        if not s or now - self.fetched.get(k, 0) > max(3 * LIVE_EVERY, 90):
+        every = check_every(k)
+        if not s or now - self.fetched.get(k, 0) > max(3 * every, 90):
             return None
-        return need_switch(s, self.rates(k), now)
+        return need_switch(s, self.rates(k), now, every)
 
     def auto_due(self, now):
         if not (self.auto and self.auto_owner and self.loaded) or self.switching or self.quitting:
@@ -2216,8 +2625,11 @@ class Watch:
             self.backoff[k] = b
             return t + b
         self.backoff.pop(k, None)
-        every = LIVE_EVERY if k == self.live else IDLE_EVERY
-        if r.get('error') and r['error'] != EXPIRED:
+        if token_key(k):  # each probe spends a sliver of quota — less often than the usage API
+            every = TOKEN_LIVE_EVERY if k == self.live else TOKEN_IDLE_EVERY
+        else:
+            every = LIVE_EVERY if k == self.live else IDLE_EVERY
+        if r.get('error') and r['error'] not in DEAD:
             every = min(every, 60.0)
         due = t + every
         s = r.get('usage') or {}
@@ -2249,14 +2661,16 @@ class Watch:
         self.live, self.verified, self.logged_in = live, verified, logged_in
         if live != prev_live:
             self.hist = []
-        self.note_sample(live, (results.get(live) or {}).get('usage'), t)
+        r_live = results.get(live) or {}
+        self.note_sample(live, r_live.get('usage'), r_live.get('at') or t)
         keys = {ekey(e) for e in entries}
         for d in (self.results, self.fetched, self.due, self.backoff):
             for k in [k for k in d if k not in keys]:
                 del d[k]
         for k, r in results.items():
-            self.results[k], self.fetched[k] = r, t
-            self.due[k] = self.next_due(k, r, t)
+            at = r.get('at') or t  # a token account's reused probe keeps the time it was made
+            self.results[k], self.fetched[k] = r, at
+            self.due[k] = self.next_due(k, r, at)
         for k in keys:
             self.due.setdefault(k, 0)  # an account another cs just added is fetched right away
         if self.loaded and live and live != prev_live and live not in results:
@@ -2388,7 +2802,9 @@ class Watch:
 
     def frame(self, cols, now):
         clock = local_dt(now)
-        sub = c(f'current account every {span(LIVE_EVERY)} · others every {span(IDLE_EVERY)}', '2')
+        sub = c(f'current account every {span(LIVE_EVERY)} · others every {span(IDLE_EVERY)}'
+                + (f' · token accounts {span(TOKEN_LIVE_EVERY)} / {span(TOKEN_IDLE_EVERY)}'
+                   if any(is_token(e) for e in self.entries) else ''), '2')
         if self.inflight and not self.switching:
             sub += c(' · fetching…', '33')
         lines = [c('Claude accounts · remaining usage', '1') + c(' · soonest weekly reset first', '1;36')
@@ -2573,6 +2989,10 @@ HELP = f"""cs — Claude subscription accounts: remaining usage + switching (the
   cs <n|name>     switch to that account (e.g. cs 2 · cs joe · cs jay-team)
                   numbers follow the table order and change after a reset — use the name when you have not just seen the table
   cs add [email]  log a new account in and store it — use this instead of /login so the current account is not lost
+  cs add-token NAME [PLAN]
+                  store a token from claude setup-token as account NAME (piped in, or typed at a hidden prompt)
+                  PLAN: {' · '.join(TOKEN_PLANS)} (default Max 20x)
+  cs share        run CS_SHARE_CMD for the login in use (token accounts only)
   cs rm [n|name]  remove a stored account — alone: pick it with ↑↓ · asks first (-y skips) · the file moves to ~/.claude-accounts/removed/
   cs auto [on|off] show, enable or disable auto-switch (same as a on the live screen)
   cs keep         run the live screen inside tmux — survives closed windows and dropped SSH sessions (run again to re-attach)
@@ -2582,6 +3002,13 @@ auto-switch: while a live cs screen is open it keeps the first-in-line account (
          draining account just before it runs dry (≤{AUTO_FLOOR:g}% left, or draining fast enough to hit 0 before the next check)
          for the next account in line. It never moves onto an account with extra usage enabled, or one with ≤{AUTO_MIN:g}% left.
          Nothing moves while no screen is open — keep one running with cs keep. Log: ~/.claude-accounts/auto-switch.log
+
+token accounts: a setup-token (valid a year, no refresh token) can be used by several macOS users at once — a normal login
+         cannot. cs never refreshes it and never sends it to /api/oauth/*; its limits come from a one-token request (a sliver
+         of quota, can open the 5-hour window) every {span(TOKEN_LIVE_EVERY)} while in use and every {span(TOKEN_IDLE_EVERY)} otherwise (CS_TOKEN_INTERVAL ·
+         CS_TOKEN_IDLE_INTERVAL). No per-model column; claude shows no email while it is in use.
+         CS_SHARE_CMD='<command>': run after every switch to a token account (also by auto-switch) with {{"claudeAiOauth": {{…}}}}
+         of that login on stdin and CS_SHARE_ACCOUNT=<name> — e.g. to put it into other users' keychains. Never with a normal login.
 
 codex:   when OpenClaw runs on this machine, the row under the accounts is the ChatGPT/Codex subscription its agents use. It is only
          shown — OpenClaw keeps that login itself, so cs cannot switch it. CS_OPENCLAW_BIN=off hides the row.
@@ -2614,11 +3041,15 @@ def main(argv):
         return keep()
     if args and args[0] in ('rm', 'remove', 'del', 'delete'):
         return remove(args[1:])  # takes the vault lock itself (not while the picker waits for keys)
+    if args and args[0] == 'add-token':
+        return add_token(args[1:])  # takes the vault lock itself (not while the prompt waits for the token)
     if not args and interactive():
         return watch()  # the worker takes the vault lock per job only
     with vault_lock():
         if args and args[0] in ('add', 'login'):
             return add(args[1] if len(args) > 1 else None)
+        if args == ['share']:
+            return share_cmd()
         if args and args[0] in ('ls', 'list') and len(args) == 1:
             entries, _, _, _ = status(show=True)
             if len(entries) < 2:
