@@ -1,0 +1,64 @@
+{
+  "id": "claude-switch",
+  "name": "Claude Switch",
+  "description": "Read local subscription limits and change the shared Claude login. Requires operator.admin.",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  },
+  "dashboard": {
+    "dataBindings": [
+      {
+        "id": "snapshot",
+        "method": "claude-switch.snapshot",
+        "description": "Read cached Claude seat aliases, availability and Codex quota. Admin only."
+      }
+    ],
+    "actionVerbs": [
+      {
+        "id": "apply",
+        "method": "claude-switch.apply",
+        "description": "Change the host's Claude login (disables auto) or its auto-switch setting. Admin only.",
+        "paramShape": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "version",
+            "confirmed"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "auto-on",
+                "auto-off",
+                "select"
+              ]
+            },
+            "version": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{24}$"
+            },
+            "target": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{24}$"
+            },
+            "confirmed": {
+              "type": "boolean",
+              "const": true
+            }
+          }
+        }
+      }
+    ]
+  },
+  "version": "1.0.0",
+  "contracts": {
+    "tools": []
+  }
+}

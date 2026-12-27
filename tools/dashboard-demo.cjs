@@ -1,0 +1,75 @@
+// Optional visual test and README capture. Needs Playwright and Chromium.
+// Synthetic data only; no Gateway, Python, live logins or cookies used.
+const assert = require('node:assert/strict');
+const { chromium } = require('playwright');
+const fs = require('node:fs');
+const path = require('node:path');
+const root = path.resolve(__dirname, '..');
+const html = fs.readFileSync(path.join(root,'dashboard/widget.html'),'utf8');
+const now = Date.UTC(2026,8,7,10,15);
+const rows = ['alice','bob','carol','drew-team','drew'].map((name,i) => {
+  const reset = now + 3600000 * [4,26,51,88,109][i];
+  return {name, id: String(i+1).repeat(24), plan: i===3?'Team 5x':'Max 20x',
+    at:now-i*45000, week:{left:[36,75,84,99,100][i],reset}, fable:{left:[6,61,78,99,100][i],reset},
+    short: i===3?{left:95,reset:now+3600000}:null, blocked:i===4?'extra':null};
+});
+const data={schema:1,now,rows,auto:true,running:true,live:rows[0].id,next:rows[1].id,total:75,
+  version:'a'.repeat(24),codex:{plan:'Pro 200',week:{left:92,reset:now+123*3600000},at:now-61000}};
+const style='<style>body{margin:18px;--text:#222933;--muted:#626b77;--ok:#087456;--danger:#b54919;--font-body:system-ui;background:white}</style>';
+function mockHost(sample){
+  window.sent=[];
+  window.openclaw={
+    data:{read:async key=>{ if(key!=='claude-switch.snapshot')throw Error();return sample; }},
+    action:{run:async(key,p)=>{
+      if(key!=='claude-switch.apply')throw Error();
+      window.sent.push(p);
+      if(p.op==='select')sample.live=p.target;
+      sample.auto=sample.running=p.op==='auto-on';
+      return sample;
+    }}
+  };
+}
+const mock='<script>('+mockHost.toString()+')('+JSON.stringify(data)+')</script>';
+(async()=>{
+  const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined});
+  try {
+    for(const [width,lang,snapshot] of [[820,'en',false],[360,'ko',false],[318,'en',false],[680,'ko',true]]) {
+      const page=await browser.newPage({viewport:{width,height:1024},timezoneId:'UTC',deviceScaleFactor:1.5});
+      page.setDefaultTimeout(4000);
+      const errors=[];
+      page.on('pageerror',e=>errors.push(e.message));
+      await page.setContent(style+(snapshot?'':mock)+html.replace('/*BOOT*/null',JSON.stringify({lang,snapshot:snapshot?data:null})));
+      await page.waitForSelector('#cs-list .seat.current');
+      assert.equal(await page.locator('.seat:not(.labels)').count(),3);
+      await page.click('#cs-more');
+      assert.equal(await page.locator('.seat:not(.labels)').count(),5);
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('#cs-board').scrollWidth<=document.querySelector('#cs-board').clientWidth+1));
+      if(width===820 && process.argv.includes('--capture')){
+        await page.mouse.move(0,0);
+        const box=await page.locator('#cs-board').boundingBox();
+        await page.screenshot({path:path.join(root,'assets/dashboard.png'),clip:{x:0,y:0,width,height:Math.ceil(box.y+box.height+18)}});
+      }
+      if(snapshot) assert.equal(await page.locator('#cs-auto,.act').count(),0);
+      else {
+        const pick=page.locator('button[aria-label^="bob "]');
+        assert.equal(await page.locator('button[aria-label^="drew "]').isDisabled(),true);
+        await pick.click(); await page.click('#cs-no');
+        assert.equal(await page.evaluate(()=>sent.length),0);
+        await pick.click(); await page.click('#cs-yes');
+        assert.deepEqual(await page.evaluate(()=>sent[0]),{confirmed:true,op:'select',version:data.version,target:rows[1].id});
+        assert.equal(await page.locator('#cs-auto').getAttribute('aria-pressed'),'false');
+        await page.click('#cs-auto'); await page.click('#cs-yes');
+        assert.equal(await page.evaluate(()=>sent[1].op),'auto-on');
+        await page.click('#cs-auto'); await page.click('#cs-yes');
+        assert.equal(await page.evaluate(()=>sent[2].op),'auto-off');
+        await page.evaluate(()=>{openclaw.data.read=()=>Promise.reject(Error())});
+        await page.click('#cs-retry');
+        await page.waitForSelector('#cs-auto:disabled');
+        assert.match(await page.locator('#cs-summary').innerText(),/bob/);
+      }
+      assert.deepEqual(errors,[]);
+      await page.close();
+      console.log('ok',width,lang,snapshot?'snapshot':'interactive');
+    }
+  } finally {await browser.close()}
+})().catch(e=>{console.error(e);process.exitCode=1});

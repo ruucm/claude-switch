@@ -1,0 +1,292 @@
+<style>
+#cs-board {
+  --line:var(--border,#85899040);--sub:var(--muted,#7c8492);
+  --ink:var(--text,inherit);--brand:#db7951;--good:var(--ok,#16846a);
+  --low:var(--danger,#cb5533);--mono:var(--font-mono,monospace);
+  font:13px/1.45 var(--font-body,system-ui);font-variant-numeric:tabular-nums;
+  color:var(--ink);word-break:keep-all;container-type:inline-size;
+}
+#cs-board * {box-sizing:border-box}
+#cs-board [hidden]{display:none!important}
+#cs-board button {border:1px solid var(--line);background:none;color:inherit;font:inherit;font-size:12px;
+  line-height:1.3;min-height:32px;border-radius:8px;padding:5px 11px;cursor:pointer}
+#cs-board button:hover:enabled {background:color-mix(in srgb,currentColor 8%,transparent)}
+#cs-board button:focus-visible {outline:2px solid var(--accent,#5992e1);outline-offset:2px}
+#cs-board button:disabled {opacity:.5;cursor:default}
+#cs-board .flex {display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+#cs-board .between {justify-content:space-between}
+#cs-board .small {font-size:12px;color:var(--sub)}
+#cs-board .head {font-weight:650;letter-spacing:-.2px;font-size:15px}
+#cs-board .cards {display:grid;grid-template-columns:1.3fr 1fr;gap:10px;margin-bottom:14px}
+#cs-board .kpi {border:1px solid var(--line);padding:13px 16px;display:flex;gap:9px;flex-direction:column;
+  border-radius:13px;min-width:0;background:linear-gradient(110deg,color-mix(in srgb,var(--brand) 5%,transparent),transparent)}
+#cs-board .kpi:only-child {grid-column:1/-1}
+#cs-board .kpi .top {min-height:32px}
+#cs-board .kpi .head:before {content:'';display:inline-block;background:var(--brand);border-radius:3px;width:10px;height:10px;margin-right:8px}
+#cs-board .account {font-size:18px;font-weight:650;overflow-wrap:anywhere;letter-spacing:-.4px}
+#cs-board .big {font-size:28px;font-weight:650;letter-spacing:-1.2px;line-height:1.15}
+#cs-board .num {width:38px;text-align:right;font-weight:600}
+#cs-board .meter {flex:1;min-width:26px;height:6px;border-radius:5px;overflow:hidden;background:#898d9529}
+#cs-board .meter i {display:block;height:100%;border-radius:5px;background:var(--brand)}
+#cs-board .kpi .meter {flex:none}
+#cs-board .tag {font-size:11px;padding:2px 6px;border-radius:6px;background:#898d951c;font-weight:600}
+#cs-board .ok {color:var(--good);background:color-mix(in srgb,var(--good) 10%,transparent);border-color:transparent}
+#cs-board .warn {color:var(--low)}
+#cs-board .ghost {color:var(--sub)}
+#cs-board .seat {display:grid;grid-template-columns:minmax(136px,1.15fr) minmax(100px,1fr) 62px 62px 132px 79px;
+  gap:10px;align-items:center;border-top:1px solid var(--line);padding:8px 9px}
+#cs-board .seat.read {grid-template-columns:minmax(136px,1.15fr) minmax(100px,1fr) 62px 62px 132px}
+#cs-board .seat>span {text-align:right}
+#cs-board .seat .name {overflow-wrap:anywhere}
+#cs-board .labels {border:0;font-size:11px;color:var(--sub);padding-bottom:6px}
+#cs-board .current {background:color-mix(in srgb,var(--brand) 7%,transparent)}
+#cs-board .narrow {display:none}
+#cs-board .more {width:100%;margin:4px 0}
+#cs-board .notice:not(:empty),#cs-board .ask {padding:10px 12px;border-radius:10px;background:#8d909b12;margin:8px 0}
+#cs-board .ask {border:1px solid var(--line)}
+#cs-board .why {margin:5px 0 10px}
+#cs-board .foot {margin:7px 0 1px;font-size:11px}
+#cs-board .stat {margin:2px 0}
+#cs-board .short {font-size:10px;color:var(--sub);display:block}
+@container(max-width:680px){
+  #cs-board .seat,#cs-board .seat.read {grid-template-columns:minmax(88px,1fr) minmax(76px,.85fr) auto;gap:4px 8px;padding:9px 4px}
+  #cs-board .wide,#cs-board .labels {display:none}
+  #cs-board .seat .narrow {display:block;grid-column:1/-1;font-size:11px;text-align:left}
+  #cs-board .cards {grid-template-columns:1fr}
+  #cs-board .kpi {padding:10px 12px;gap:6px}
+  #cs-board .big {font-size:24px}
+  #cs-board .seat.read .meter-wrap {grid-column:2/-1}
+}
+@container(max-width:360px){
+  #cs-board .seat:not(.read) {grid-template-columns:1fr auto}
+  #cs-board .seat:not(.read) .meter-wrap {grid-column:1;grid-row:2}
+  #cs-board .seat:not(.read) .act {grid-column:2;grid-row:1/3}
+}
+</style>
+<section id="cs-board" aria-label="Claude &amp; Codex">
+  <div id="cs-summary" class="cards"></div>
+  <div id="cs-alert" role="status" class="notice">Claude Switch…</div>
+  <div id="cs-panel" hidden>
+    <div class="flex between stat"><b id="cs-left"></b><span class="small" id="cs-order"></span></div>
+    <div id="cs-ask" class="ask" hidden>
+      <b id="cs-question"></b>
+      <div id="cs-why" class="why small"></div>
+      <div class="flex"><button id="cs-yes" class="ok"></button><button id="cs-no"></button></div>
+    </div>
+    <div id="cs-list"></div>
+    <button id="cs-more" class="more" hidden></button>
+  </div>
+  <div class="flex between small foot">
+    <span id="cs-asof"></span>
+    <button id="cs-retry" hidden></button>
+  </div>
+</section>
+<script>
+(() => {
+  const boot = /*BOOT*/null;
+  const root = document.getElementById('cs-board'), $ = id => root.querySelector('#cs-'+id);
+  const ko = boot.lang === 'ko' || (boot.lang === 'auto' && navigator.language.startsWith('ko'));
+  const L = (en, kr) => ko ? kr : en;
+  const read = !!boot.snapshot;
+  const date = new Intl.DateTimeFormat(ko?'ko-KR':'en-GB',{month:'numeric',day:'numeric',weekday:'short'});
+  const hour = new Intl.DateTimeFormat('en-GB',{hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+  const hm = t => t ? hour.format(t) : '—';
+  const stamp = t => t ? date.format(t)+' '+hm(t) : '—';
+  const text = w => w?.left == null ? '—' : w.left+'%';
+  const tone = w => w?.left == null ? 'ghost' : w.left<=10 ? 'warn' : '';
+  const errors = {
+    expired:L('Sign in again','로그인 만료'), stale:L('Outdated','갱신 지연'), extra:L('Extra billing','추가 과금'),
+    empty:L('Exhausted','한도 소진'), unknown:L('No quota data','한도 미확인'), unverified:L('Login not verified','로그인 확인 필요'),
+    changed:L('Account or setting changed. Check again.','계정이나 설정이 바뀌었어. 다시 확인해 줘.'),
+    busy:L('A change is already in progress.','다른 전환이 진행 중이야.'),
+    unavailable:L('Could not verify usage. Check cs.','사용량 확인 실패. cs 상태를 확인해 줘.')
+  };
+  const check = L('Check the plugin, widget grant and admin access.','플러그인, 위젯 권한과 관리자 접속을 확인해 줘.');
+  const run = L('Keep cs running (cs keep) for fresh limits and automatic switching.','사용량 갱신과 자동 전환에는 실행 중인 cs가 필요해. 터미널에서 cs keep으로 유지할 수 있어.');
+  const nextLabel = L('Next candidate','다음 후보'), week = L('Weekly left','주간 잔여'), five = L('5-hour','5시간');
+  const on = L('Auto on','자동 전환 켜짐'), off = L('Auto off','자동 전환 꺼짐');
+  let data = boot.snapshot, expanded = false, busy = false, failed = false, pending = null, notice = '';
+  const active = () => data.rows.find(r => r.id===data.live);
+  function add(parent,tag,cls,value) {
+    const el = document.createElement(tag);
+    el.className = cls;
+    if(value!=null) el.textContent = value;
+    parent.append(el);
+    return el;
+  }
+  function btn(parent,cls,value,action) {
+    const b = add(parent,'button',cls,value);
+    b.type='button'; b.onclick=action; b.disabled=busy || failed;
+    return b;
+  }
+  function bar(parent,w) {
+    const track=add(parent,'div','meter');
+    track.setAttribute('aria-hidden','true');
+    add(track,'i','').style.width=(w?.left??0)+'%';
+  }
+  function metric(row, isClaude) {
+    const box=add($('summary'),'div','kpi');
+    if(!isClaude) box.style.setProperty('--brand','#239e8a');
+    const top=add(box,'div','flex between top'), brand=add(top,'div','flex');
+    add(brand,'span','head',isClaude?'Claude':'Codex');
+    if(isClaude) {
+      add(brand,'span','small',data.rows.length+L(' seats','개'));
+      const status=data.auto ? data.running ? '● '+on : L('Auto · inactive','자동 전환 대기') : off;
+      const cls=data.auto ? data.running ? 'ok' : 'warn' : 'ghost';
+      if(read) add(top,'span','tag '+cls,status);
+      else {
+        const sw=btn(top,cls,status,()=>ask(null));
+        sw.id='cs-auto'; sw.setAttribute('aria-pressed',data.auto);
+        if(!row && !data.auto) sw.disabled=true;
+      }
+    } else add(top,'span','tag ghost',L('View only','조회 전용'));
+    const center=add(box,'div','flex between'), name=add(center,'div','flex');
+    add(name,'b','account',isClaude ? row?.name||'—' : row.plan);
+    if(isClaude&&row) add(name,'span','small',row.plan);
+    const quota=add(center,'div','flex');
+    add(quota,'span','small',week);
+    add(quota,'span','big '+tone(row?.week),text(row?.week));
+    bar(box,row?.week);
+    const detail=add(box,'div','flex between small');
+    if(row?.fable) add(detail,'span',tone(row.fable),'Fable '+text(row.fable));
+    if(row?.short) add(detail,'span',tone(row.short),five+' '+text(row.short)+(row.short.reset?' ↻ '+hm(row.short.reset):''));
+    if(isClaude && data.auto) {
+      const next=data.rows.find(r=>r.id===data.next);
+      add(detail,'span','',nextLabel+' → '+(next?.name||'—'));
+    }
+    if(row) {
+      const foot=add(box,'div','flex between small');
+      add(foot,'span','',L('Resets ','주간 초기화 ')+stamp(row.week?.reset));
+      add(foot,'span',row.stale?'warn':'',(row.stale?errors.stale+' · ':'')+L('As of ','조회 ')+(row.stale?stamp(row.at):hm(row.at)));
+    }
+  }
+  function drawList() {
+    $('list').replaceChildren();
+    const listClass='seat'+(read?' read':'');
+    const head=add($('list'),'div',listClass+' labels');
+    const headings=[L('Account','계정'),week,'Fable',five,L('Weekly reset','주간 초기화')];
+    headings.forEach((h,i)=>add(head,i?'span':'div','',h));
+    let visible=0;
+    for(const [i,r] of data.rows.entries()) {
+      const current=r.id===data.live, candidate=data.auto && r.id===data.next;
+      if(!expanded && i>=3 && !current && !candidate) continue;
+      visible++;
+      const line=add($('list'),'div',listClass+(current?' current':''));
+      line.title=L('Last sample ','마지막 조회 ')+stamp(r.at);
+      const left=add(line,'div',''), name=add(left,'div','flex name');
+      add(name,'b','',r.name);
+      if(current) add(name,'span','tag ok',L('Active','사용 중'));
+      else if(candidate) add(name,'span','tag',L('Next','후보'));
+      if(r.blocked) add(name,'span','warn',errors[r.blocked]);
+      add(left,'div','small wide',r.plan);
+      const w=add(line,'div','flex meter-wrap');
+      bar(w,r.week);add(w,'span','num '+tone(r.week),text(r.week));
+      for(const item of [r.fable,r.short]) {
+        const cell=add(line,'span','wide '+tone(item),text(item));
+        if(item?.reset) cell.title=stamp(item.reset);
+        if(item && item===r.short && item.reset) add(cell,'span','short',hm(item.reset));
+      }
+      add(line,'span','small wide',stamp(r.week?.reset));
+      if(!read) {
+        if(current) add(line,'span','act','✓');
+        else {
+          const pick=btn(line,'act',L('Select','선택'),()=>ask(r));
+          pick.setAttribute('aria-label',r.name+' '+L('Select','선택'));
+          if(r.blocked || !data.live) pick.disabled=true;
+        }
+      }
+      const details=[r.plan,r.fable?'Fable '+text(r.fable):'',r.short?five+' '+text(r.short)+(r.short.reset?' ↻ '+hm(r.short.reset):''):'', '↻ '+stamp(r.week?.reset)];
+      add(line,'span','small narrow',details.filter(Boolean).join(' · '));
+    }
+    const more=$('more');
+    more.hidden=!expanded && visible===data.rows.length;
+    more.textContent=expanded?L('Show less ↑','접기 ↑'):L('Show '+(data.rows.length-visible)+' more ↓','나머지 '+(data.rows.length-visible)+'개 보기 ↓');
+    more.setAttribute('aria-expanded',expanded);
+  }
+  function draw() {
+    if(!data) return;
+    const row=active();
+    $('summary').replaceChildren();
+    metric(row,true);
+    if(data.codex) metric(data.codex,false);
+    $('panel').hidden=!data.rows.length;
+    $('left').textContent=L('Claude limits remaining','Claude 계정별 잔여량');
+    $('order').textContent=(data.total!=null ? L('Est. weekly total ','주간 합산 약 ')+data.total+'% · ':'')+L('Soonest reset first','초기화 빠른 순');
+    drawList();
+    const hints=[];
+    if(notice) hints.push(notice);
+    if(failed) hints.push(check);
+    if(!data.rows.length) hints.push(L('No seats. Run cs add.','저장된 계정이 없어. cs add로 등록해 줘.'));
+    else if(!row) hints.push(errors.unverified);
+    if((data.auto&&!data.running)||row?.stale) hints.push(run);
+    $('alert').textContent=hints.join(' ');
+    $('asof').textContent=(read?L('Read-only snapshot','조회 전용'):L('Live · 30 s','30초마다 갱신'))+' · '+stamp(data.now)+' · '+date.resolvedOptions().timeZone+L(' · — not reported',' · — 정보 없음');
+  }
+  function ask(target) {
+    if(read || busy || failed) return;
+    pending={version:data.version,confirmed:true,op:target?'select':data.auto?'auto-off':'auto-on'};
+    if(target) pending.target=target.id;
+    $('question').textContent=target?active().name+' → '+target.name:
+      data.auto?L('Turn auto-switch off?','자동 전환을 끌까?'):L('Turn auto-switch on?','자동 전환을 켤까?');
+    $('why').textContent=target?
+      L('Changes the shared Claude login for all processes. In-flight requests may finish on the previous login.',
+        '같은 로그인을 쓰는 모든 Claude 작업에 적용돼. 진행 중인 요청은 기존 계정에서 끝날 수 있어.')+
+      (/^(Team|Enterprise)/.test(target.plan)?L(' Team policies apply.',' 팀 정책이 적용돼.'):''):
+      data.auto?L('Keep the current login until you select another.','직접 바꾸기 전까지 현재 계정을 유지해.'):
+      L('cs may switch immediately to a seat with an earlier reset. ','cs가 초기화가 빠른 계정으로 바로 바꿀 수 있어. ')+run;
+    $('yes').textContent=target ? data.auto?L('Turn auto off & switch','자동 전환 끄고 선택'):L('Switch','전환'):
+      data.auto?L('Turn off','끄기'):L('Turn on','켜기');
+    $('ask').hidden=false; $('no').focus({preventScroll:true}); $('ask').scrollIntoView({block:'nearest'});
+  }
+  function cancel(){ pending=null; $('ask').hidden=true; }
+  $('no').textContent=L('Cancel','취소');
+  $('no').onclick=cancel;
+  root.addEventListener('keydown',e=>{if(e.key==='Escape') cancel()});
+  $('more').onclick=()=>{expanded=!expanded;drawList()};
+  $('yes').onclick=()=>{
+    if(!pending||busy||failed||read) return;
+    const req=pending;cancel();sync(req);
+  };
+  async function sync(req) {
+    if(read||busy||pending) return;
+    if(!req && notice===L('Applied.','적용했어.')) notice='';
+    busy=true;
+    $('retry').disabled=true;
+    if(req) {
+      notice=L('Applying…','적용 중…');draw();
+    }
+    let again=false;
+    try {
+      const next=req ? await window.openclaw.action.run('claude-switch.apply',req) :
+        await window.openclaw.data.read('claude-switch.snapshot',{});
+      if(next?.schema!==1) {
+        if(!req) throw Error();
+        failed=true; again=true;
+        notice=errors[next?.error]||L('Change not confirmed.','변경을 확인하지 못했어.');
+      } else {
+        data=next; failed=false;
+        if(req) notice=L('Applied.','적용했어.');
+
+      }
+    } catch {
+      failed=true;
+      if(req) {notice=L('Check the current state before trying again.','다시 시도하기 전에 현재 상태를 확인해 줘.');again=true}
+    } finally {
+      busy=false;
+      if(data) draw(); else $('alert').textContent=check;
+      $('retry').disabled=false;
+      if(again) setTimeout(()=>sync(),800);
+    }
+  }
+  if(read) draw();
+  else {
+    $('retry').hidden=false;
+    $('retry').textContent=L('Refresh','새로고침');
+    $('retry').onclick=()=>{notice='';cancel();sync()};
+    setTimeout(()=>sync(),200);
+    setTimeout(()=>{if(!data)sync()},2000);
+    setInterval(()=>{if(!document.hidden)sync()},30000);
+    document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync()});
+  }
+})();
+</script>

@@ -1403,7 +1403,7 @@ def relogin_hint(e):
     return h
 
 
-def switch(entries, live_oauth, live_key, target, say=print, show_usage=True):
+def switch(entries, live_oauth, live_key, target, say=print, show_usage=True, *, require_same_login=False):
     """Swap the login file to `target`. Messages go through `say` (the live screen collects them in its message area)."""
     labs = labels_for(entries)
     tk = ekey(target)
@@ -1429,6 +1429,8 @@ def switch(entries, live_oauth, live_key, target, say=print, show_usage=True):
         raw, cred, oauth, acct, src = read_live()
         if (oauth.get('refreshToken'), oauth.get('accessToken')) != \
                 (live_oauth.get('refreshToken'), live_oauth.get('accessToken')):
+            if require_same_login:
+                raise CsError('login changed during confirmation')
             # Claude rotated its token or someone logged in meanwhile → identify again and store the newest login
             key, verified, prof = identify(oauth, acct, entries)
             if key == tk:
@@ -2022,6 +2024,9 @@ class Worker(threading.Thread):
             if target is None or ekey(target) == live:
                 return ('fetched', job, snap, now, [], {'skip': True})
             why = f'{labs[ekey(target)]} {first_in_line_reason(target, results, now)}'
+        # A manual selection can disable auto while this job is queued behind the vault lock.
+        if not auto_enabled() or live != seen_live:
+            return ('fetched', job, snap, now, [], {'skip': True})
         msgs = []
         switch(entries, oauth, live, target, say=msgs.append, show_usage=False)
         e2, o2, live2, v2, r2, li2 = collect({ekey(target), live})
@@ -2575,6 +2580,7 @@ HELP = f"""cs — Claude subscription accounts: remaining usage + switching (the
   cs add [email]  log a new account in and store it — use this instead of /login so the current account is not lost
   cs rm [n|name]  remove a stored account — alone: pick it with ↑↓ · asks first (-y skips) · the file moves to ~/.claude-accounts/removed/
   cs auto [on|off] show, enable or disable auto-switch (same as a on the live screen)
+  cs dashboard --session KEY [--tab ID]   pin the optional OpenClaw dashboard (see README)
   cs keep         run the live screen inside tmux — survives closed windows and dropped SSH sessions (run again to re-attach)
   cs help         this help
 
@@ -2600,6 +2606,11 @@ def main(argv):
     if args and args[0] in ('-h', '--help', 'help'):
         print(HELP)
         return 0
+    if args and args[0] == 'dashboard':
+        script = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'dashboard', 'pin.py')
+        if not os.path.isfile(script):
+            raise CsError('install the full claude-switch repository for the optional dashboard')
+        os.execv(sys.executable, [sys.executable, '-I', '-B', script, *args[1:]])
     if args and args[0] == 'auto':
         arg = args[1].lower() if len(args) > 1 else ''
         if arg in ('on', '1', 'true'):

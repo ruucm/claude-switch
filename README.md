@@ -27,6 +27,7 @@ comes first keeps the most usable quota alive across all accounts.
 
 ## What it does
 
+- **[OpenClaw dashboard](#openclaw-dashboard)** — inspect limits, toggle auto-switch or select an account without returning to the terminal.
 - **One table for all accounts** — 5-hour window, weekly window, per-model weekly window (e.g. Fable),
   time until each reset, extra-usage warnings, team seats, and a `Left/Total` column that puts
   Max 20x and Team/Max 5x seats on one scale so the numbers can be added up.
@@ -74,6 +75,85 @@ macOS notes: `python3` comes with the Xcode command line tools (`xcode-select --
 `cs keep` needs tmux (`brew install tmux`); if `~/.local/bin` is not on your `PATH`, add
 `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`. The first `cs` run reads the keychain item Claude Code
 created — no extra setup, and nothing is copied out of the keychain except into `~/.claude-accounts`.
+
+## OpenClaw dashboard
+
+See the current Claude login, next eligible seat, local reset times, weekly, 5-hour and Fable
+limits, and optional Codex usage on a single session dashboard. Expand the list to see every seat. The **optional**
+Gateway plugin adds live reads and confirmation buttons. The terminal works without OpenClaw or Node.js.
+
+<p align="center"><img src="assets/dashboard.png" width="820" alt="OpenClaw subscription widget with synthetic accounts, auto-switch and a view-only Codex card"></p>
+
+### Quick start
+
+On the Gateway machine, use the **same OS user, HOME, Claude configuration and vault** as the Claude CLI.
+You need a local OpenClaw Gateway with dashboard bindings and actions (target: 2026.12.10), a Control UI
+administrator, and `python3` on the Gateway's PATH. Use a trusted private board. From the full checkout above:
+
+```sh
+cs ls                                  # store the current login and sample limits
+openclaw plugins install "$PWD"         # review the local code and installation prompt first
+cs dashboard --session agent:main:main  # or use your own dashboard URL instead of this key
+```
+
+Keep one **up-to-date** `cs` screen running for continuous sampling and automatic switching.
+If you don't already have one, run `cs keep` and detach with Ctrl+B, then D (tmux). Restart old
+`cs` screens after upgrading. The widget does not start workers, enable auto-switch or change logins when installed.
+You can also install the plugin directly with `openclaw plugins install git:github.com/ruucm/claude-switch@<reviewed-commit>`
+instead of installing the directory. Keep the matching checkout for the `cs` CLI.
+
+Open the chosen session's dashboard in Control UI. If prompted, review the two widget capabilities:
+`claude-switch.snapshot` (cached status) and `claude-switch.apply` (change the shared Claude login or auto mode).
+The **same name updates in place**. To target a specific existing board rather than the main session:
+
+```sh
+cs dashboard --session 'https://example.org/dashboard/main/ops-12345678' --tab ops --lang en
+```
+
+Replace the example with the clean Control UI link (no token, fragment or query), or a full session key.
+The configured Gateway resolves the session, **not** the hostname in the link. For nonstandard or ambiguous
+links, supply the key. Omit `--tab` for the first tab; `--after NAME` places a new widget after another widget.
+Use `--lang ko` for Korean or `--lang en` for English (default: browser language, English fallback).
+
+### What the controls do
+
+- **Select** → confirm: recheck the seat's quota and extra billing, turn auto-switch off and switch the
+  **machine's shared Claude login**, not just this conversation. In-flight requests may finish on the old
+  account. Team policies can change with the login. A stale, expired, exhausted or extra-billing seat is
+  blocked. If a request times out, check the current login and auto state before retrying.
+- **Auto** → confirm: change the same setting as `cs auto on|off`. Enabling it can trigger an immediate
+  switch. Inactive means the setting is on but no live screen holds the lock. The next candidate is a
+  cache-based estimate; the worker checks fresh data before switching. Fable is not a separate trigger.
+- **Refresh** reads local state, not provider APIs. Visible live widgets read every 30 seconds. The live
+  screen normally samples the active login each minute and other logins and Codex every five minutes.
+  Check the sample times: a dash is unknown, not zero. The estimated weighted total excludes Codex and
+  is hidden if the Claude data is incomplete. Codex is always **view only**.
+
+### No plugin? Pin a read-only snapshot
+
+```sh
+cs ls
+cs dashboard --session agent:main:main --snapshot
+```
+
+This embeds aliases, plan names, limits and timestamps in the board, visible to anyone who can view it.
+It is **not live**. Run again with `--refresh-snapshot` to update only an existing snapshot, or without either
+flag after installing the plugin to upgrade in place. Do not schedule snapshot updates on a live widget.
+
+### Access and maintenance
+
+The plugin runs trusted local code. Review it before installing. Both RPCs additionally require
+`operator.admin`, including direct calls. Only grant the write capability to code you trust: confirmation is
+a UI safeguard, **not** an authorization boundary. The widget does not receive login files, OAuth tokens,
+full email addresses or Gateway credentials. The plugin has no browser extension, inbound listener, model
+calls or shell command input. It invokes the bundled Python bridge; a confirmed selection can fetch usage
+and refresh an idle login just like the CLI. Labels are not anonymous. To resolve a missing login or stale
+limits, check `cs ls`, `cs auto` and the Gateway's user/environment. For missing controls check plugin activation
+(`openclaw plugins inspect claude-switch --runtime --json`), admin scopes and widget grants.
+
+After upgrading the plugin and CLI, run the pin command again to update the widget HTML, then review any new grants.
+To remove it, delete the widget from the dashboard and run `openclaw plugins uninstall claude-switch`.
+This does not delete CLI accounts or change the current auto-switch setting.
 
 ## Usage
 
@@ -216,6 +296,16 @@ Do not use `/logout` inside `claude` — it can invalidate the stored login of t
 - This relies on undocumented CLI behaviour (file paths, lock names, endpoints). A CLI update can break it.
 
 ## Tests
+
+Dashboard checks (isolated vault, mock Gateway and synthetic accounts):
+
+```sh
+python3 -I dashboard/test_bridge.py
+node --test dashboard/test_methods.mjs
+openclaw plugins validate --root .
+openclaw plugins lint --root .
+node tools/dashboard-demo.cjs   # optional: with Playwright + Chromium; add --capture to update the README image
+```
 
 ```sh
 python3 -I test_cs.py                    # ~2 minutes — the platform's login store (file on Linux, keychain on macOS)
