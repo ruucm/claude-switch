@@ -1,8 +1,20 @@
 // Optional OpenClaw plugin. No HTTP listener, tools, timers, or arbitrary command execution.
 import { execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 
-const bridge = fileURLToPath(new URL('./bridge.py', import.meta.url));
+// Agent-approved plugin archives contain one compiled backend. Use the existing local cs install,
+// never a command supplied by the board. Pin both Python sources to the reviewed checkout.
+function checkedBridge(expected) {
+  const cli = realpathSync(join(homedir(), '.local', 'bin', 'cs'));
+  const bridge = join(dirname(cli), 'dashboard', 'bridge.py');
+  const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+  if (cli !== join(dirname(cli), 'cs.py') || digest(cli)!==expected.cli || digest(bridge)!==expected.bridge)
+    throw new Error('cs version mismatch');
+  return bridge;
+}
 const ref = v => typeof v === 'string' && /^[0-9a-f]{24}$/.test(v);
 
 function valid(p, write) {
@@ -14,7 +26,8 @@ function valid(p, write) {
   return ['auto-on', 'auto-off'].includes(p.op) && keys === 'confirmed,op,version';
 }
 
-function run(write, params) {
+function run(write, params, expected) {
+  const bridge = checkedBridge(expected);
   // Do not inherit Gateway tokens, API keys, Python paths or endpoint overrides.
   const env = {};
   for (const k of ['HOME', 'USER', 'PATH', 'LANG', 'LC_ALL', 'CLAUDE_CONFIG_DIR', 'CS_VAULT_DIR',
@@ -35,7 +48,7 @@ function run(write, params) {
   });
 }
 
-export function registerDashboard(api) {
+export function registerDashboard(api, expected) {
   let writing = false;
   for (const write of [false, true]) {
     const method = write ? 'claude-switch.apply' : 'claude-switch.snapshot';
@@ -53,8 +66,8 @@ export function registerDashboard(api) {
       ctx.assertHandlerCurrent?.();
       if (write) writing = true;
       let result;
-      try { result = await run(write, params); }
-      catch { return deny('Cannot run the local Claude Switch bridge. Check python3 and cs.'); }
+      try { result = await run(write, params, expected); }
+      catch { return deny('Cannot run the local Claude Switch bridge. Check python3 and matching ~/.local/bin/cs checkout.'); }
       finally { if (write) writing = false; }
       ctx.assertHandlerCurrent?.();
       respond(true, result);

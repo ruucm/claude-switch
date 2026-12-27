@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, mkdirSync, symlinkSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerDashboard } from './methods.mjs';
 
 const methods = new Map();
+const cli = fileURLToPath(new URL('../cs.py', import.meta.url));
+const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+const expected = {cli:digest(cli),bridge:digest(new URL('bridge.py', import.meta.url))};
 registerDashboard({registerGatewayMethod(name, handler, opts) {
   methods.set(name, {handler, ...opts});
-}});
+}}, expected);
 const read='claude-switch.snapshot', write='claude-switch.apply';
 async function invoke(name, params, scopes=['operator.admin'], current=true) {
   let result;
@@ -42,11 +47,17 @@ test('real child process, empty isolated vault, no host credentials', async () =
   Object.assign(process.env,{HOME:home, CS_VAULT_DIR:join(home,'vault'), CLAUDE_CONFIG_DIR:home,
                              CS_OPENCLAW_BIN:'off',CS_CRED_STORE:'file'});
   try {
+    mkdirSync(join(home,'.local/bin'),{recursive:true});
+    symlinkSync(cli,join(home,'.local/bin/cs'));
     const {ok,data}=await invoke(read,{});
     assert.equal(ok,true);
     assert.deepEqual(data.rows,[]);
     const req={version:data.version, op:'auto-on',confirmed:true};
     assert.equal((await invoke(write,req)).data.error,'unverified');
+    const hash=expected.cli;
+    expected.cli='0'.repeat(64);
+    assert.equal((await invoke(read,{})).ok,false);
+    expected.cli=hash;
   } finally {
     process.env=old;
     rmSync(home,{recursive:true,force:true});

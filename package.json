@@ -1,6 +1,6 @@
 {
   "name": "claude-switch",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Optional OpenClaw dashboard for claude-switch",
   "license": "MIT",
@@ -12,14 +12,18 @@
     "dashboard/widget.html",
     "dashboard/pin.py",
     "openclaw.plugin.json",
-    "dashboard/methods.mjs"
+    "dashboard/methods.mjs",
+    "dist/index.js"
   ],
   "openclaw": {
     "extensions": [
-      "./dashboard/index.mjs"
+      "./dist/index.js"
     ],
     "compat": {
       "pluginApi": ">=2026.12.10"
     }
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
   }
 }

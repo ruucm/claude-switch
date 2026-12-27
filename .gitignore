@@ -3,3 +3,5 @@ __pycache__/
 parts/
 assets/_alt_*
 *.log
+
+node_modules/

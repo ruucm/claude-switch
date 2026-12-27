@@ -146,10 +146,16 @@ The plugin runs trusted local code. Review it before installing. Both RPCs addit
 `operator.admin`, including direct calls. Only grant the write capability to code you trust: confirmation is
 a UI safeguard, **not** an authorization boundary. The widget does not receive login files, OAuth tokens,
 full email addresses or Gateway credentials. The plugin has no browser extension, inbound listener, model
-calls or shell command input. It invokes the bundled Python bridge; a confirmed selection can fetch usage
+calls or shell command input. It checks the SHA-256 of both Python files and invokes the local bridge next to the CLI; a confirmed selection can fetch usage
 and refresh an idle login just like the CLI. Labels are not anonymous. To resolve a missing login or stale
 limits, check `cs ls`, `cs auto` and the Gateway's user/environment. For missing controls check plugin activation
 (`openclaw plugins inspect claude-switch --runtime --json`), admin scopes and widget grants.
+
+The plugin expects `~/.local/bin/cs` to be a symlink to the checkout's `cs.py` as shown in Install.
+The plugin and CLI must match; if either Python file changes the bridge stops until the matching plugin is installed.
+For contributors: run `python3 tools/build-plugin.py` after changing either Python file, then `openclaw plugins build`
+and `openclaw plugins validate`. For an administrator-reviewed single-file backend, use
+`openclaw plugins pack --root . --out /tmp/claude-switch.tgz --json` (requires esbuild). The local CLI is still required.
 
 After upgrading the plugin and CLI, run the pin command again to update the widget HTML, then review any new grants.
 To remove it, delete the widget from the dashboard and run `openclaw plugins uninstall claude-switch`.
