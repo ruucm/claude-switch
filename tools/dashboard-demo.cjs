@@ -13,7 +13,7 @@ const rows = ['alice','bob','carol','drew-team','drew'].map((name,i) => {
     at:now-i*45000, week:{left:[36,75,84,99,100][i],reset}, fable:{left:[6,61,78,99,100][i],reset},
     short: i===3?{left:95,reset:now+3600000}:null, blocked:i===4?'extra':null};
 });
-const data={schema:1,now,rows,auto:true,running:true,live:rows[0].id,next:rows[1].id,total:75,
+const data={schema:1,now,rows,auto:true,running:true,worker:true,live:rows[0].id,next:rows[1].id,total:75,
   version:'a'.repeat(24),codex:{plan:'Pro 200',week:{left:92,reset:now+123*3600000},at:now-61000}};
 const style='<style>body{margin:18px;--text:#222933;--muted:#626b77;--ok:#087456;--danger:#b54919;--font-body:system-ui;background:white}</style>';
 function mockHost(sample){
@@ -38,7 +38,7 @@ const mock='<script>('+mockHost.toString()+')('+JSON.stringify(data)+')</script>
       page.setDefaultTimeout(4000);
       const errors=[];
       page.on('pageerror',e=>errors.push(e.message));
-      await page.setContent(style+(snapshot?'':mock)+html.replace('/*BOOT*/null',JSON.stringify({lang,snapshot:snapshot?data:null})));
+      await page.setContent(style+(snapshot?'':mock)+html.replace('/*BOOT*/null',JSON.stringify({lang,snapshot:snapshot?{...data,running:false,worker:undefined}:null})));
       await page.waitForSelector('#cs-list .seat.current');
       assert.equal(await page.locator('.seat:not(.labels)').count(),3);
       assert.equal(await page.locator('#cs-usage .usage-used b').innerText(),lang==='ko'?'24.6% 사용':'24.6% used');
@@ -46,6 +46,9 @@ const mock='<script>('+mockHost.toString()+')('+JSON.stringify(data)+')</script>
       assert.equal(await page.locator('#cs-usage .eta').innerText(),lang==='ko'?'4시간 후':'In 4h');
       assert.equal(await page.locator('#cs-summary .eta').last().innerText(),lang==='ko'?'5일 3시간 후':'In 5d 3h');
       assert.match(await page.locator('.current .used').innerText(),/64%.*64 \/ 100/);
+      // A pinned snapshot needs a terminal to keep cs running. With the plugin nothing is left to do, so nothing is said.
+      if(snapshot) assert.match(await page.locator('#cs-alert').innerText(),/cs keep/);
+      else assert.equal(await page.locator('#cs-alert').innerText(),'');
       await page.click('#cs-more');
       assert.equal(await page.locator('.seat:not(.labels)').count(),5);
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('#cs-board').scrollWidth<=document.querySelector('#cs-board').clientWidth+1));
@@ -78,6 +81,14 @@ const mock='<script>('+mockHost.toString()+')('+JSON.stringify(data)+')</script>
         assert.match(await page.locator('#cs-usage .usage-used b').innerText(),/^12\.6%/);
         assert.equal(await page.locator('#cs-usage .eta').innerText(),lang==='ko'?'22시간 후':'In 22h');
         assert.equal(await page.locator('#cs-summary .eta').first().innerText(),lang==='ko'?'22시간 후':'In 22h');
+        const says=async change=>{
+          await page.evaluate(async c=>Object.assign(await openclaw.data.read('claude-switch.snapshot'),c),change);
+          await page.click('#cs-retry');
+          return page.locator('#cs-alert').innerText();
+        };
+        assert.match(await says({worker:false}),lang==='ko'?/백그라운드 갱신이 멈춰/:/background updates are not running/);
+        assert.match(await says({worker:true,live:null}),lang==='ko'?/어느 계정인지 확인하는 중/:/Checking whose login/);
+        assert.doesNotMatch(await says({live:rows[1].id}),/cs keep|확인|Check/);
         await page.evaluate(()=>{openclaw.data.read=()=>Promise.reject(Error())});
         await page.click('#cs-retry');
         await page.waitForSelector('#cs-auto:disabled');

@@ -21,9 +21,10 @@ When OpenClaw runs on this machine, the table also shows the ChatGPT/Codex subsc
                   ~/.claude-accounts/removed/
   cs ls           Print the table once
   cs auto [on|off] Show, enable or disable auto-switch (same as pressing a on the live screen — it only runs
-                  while a live screen is open)
+                  while a live screen or a worker runs)
   cs keep         Run the live screen inside tmux session 'cs' so it survives closed windows and dropped SSH
                   sessions (run it again to re-attach)
+  cs worker       The live screen's work without a screen — the OpenClaw plugin keeps one running
   cs help         This help
 
 How it works (verified against the Claude CLI 2.1.310 binaries — Linux x64 and macOS arm64):
@@ -51,7 +52,8 @@ How it works (verified against the Claude CLI 2.1.310 binaries — Linux x64 and
 - Usage lookups (/api/oauth/usage) are rate limited too — on 429/403 the CLI honours Retry-After, otherwise
   it backs off 5 minutes (max 1 hour) for that token, and it only calls the endpoint on demand.
   → The live screen asks once a minute for the current account, every 5 minutes for idle ones, and backs
-  off the same way when limited.
+  off the same way when limited. Several cs running side by side share what they fetched through the vault, so
+  a screen next to a worker does not double the lookups.
 """
 import codecs
 import contextlib
@@ -67,6 +69,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -136,7 +139,7 @@ AUTO_FLOOR = _env_s('CS_AUTO_FLOOR', 1, 0)
 AUTO_MIN = max(_env_s('CS_AUTO_MIN', 5, 0), AUTO_FLOOR)
 AUTO_COOLDOWN = _env_s('CS_AUTO_COOLDOWN', 30, 1)  # seconds before auto-switch is evaluated again
 SETTINGS_PATH = os.path.join(VAULT_DIR, 'settings.json')  # {"autoSwitch": true}
-AUTO_LOCK_PATH = os.path.join(VAULT_DIR, 'auto.lock')      # only the live screen holding this lock switches
+AUTO_LOCK_PATH = os.path.join(VAULT_DIR, 'auto.lock')      # only the live screen or worker holding this lock switches
 AUTO_LOG_PATH = os.path.join(VAULT_DIR, 'auto-switch.log')
 
 CODEX_PATH = os.path.join(VAULT_DIR, 'codex.json')  # the last Codex usage seen — percentages and reset times, no tokens
@@ -694,13 +697,17 @@ EXPIRED = 'login expired → cs add to sign in again'
 REFRESH_PENDING = 'token refresh pending — refreshed on the next claude request'
 
 
-def fetch_status(e, live_key, live_oauth, may_refresh):
-    """Usage of one account → {'usage'|'error'|'note'}. The account in use is never refreshed."""
+def fetch_status(e, live_key, live_oauth, may_refresh, max_age=0):
+    """Usage of one account → {'usage'|'error'|'note'}. The account in use is never refreshed.
+    max_age: usage another cs stored at most this many seconds ago is taken as it is ('at' = when that one fetched it)."""
     is_live = ekey(e) == live_key or bool(
         live_oauth.get('refreshToken') and e['claudeAiOauth'].get('refreshToken') == live_oauth.get('refreshToken'))
     v = live_oauth if (is_live and live_oauth.get('accessToken')) else e['claudeAiOauth']
     if e.get('dead') and not is_live:
         return {'error': EXPIRED}
+    at = e.get('lastUsageAt')
+    if max_age and e.get('lastUsage') and is_number(at) and 0 <= now_ms() - at <= max_age * 1000:
+        return {'usage': e['lastUsage'], 'at': at / 1000}
     if not token_fresh(v):
         if is_live:
             return {'note': REFRESH_PENDING}
@@ -1337,14 +1344,14 @@ def prepare():
     return entries, oauth, key, verified
 
 
-def collect(keys=None):
-    """Vault + current login + usage fetch (only `keys` when given) → sorted by reset.
+def collect(keys=None, ages=None):
+    """Vault + current login + usage fetch (only `keys` when given) → sorted by reset. ages: {key: max_age of fetch_status}.
     → (entries, current oauth, current account key, verified, {key: fetch result}, logged in?)"""
     entries, oauth, key, verified = prepare()
     results = {}
     todo = [e for e in entries if keys is None or ekey(e) in keys]
     with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = {ekey(e): pool.submit(fetch_status, e, key, oauth, verified) for e in todo}
+        futs = {ekey(e): pool.submit(fetch_status, e, key, oauth, verified, (ages or {}).get(ekey(e), 0)) for e in todo}
         for k, f in futs.items():
             try:
                 results[k] = f.result()
@@ -1660,8 +1667,8 @@ def remove(args):
 
 
 # ── auto-switch ───────────────────────────────────────────────────────
-# The on/off setting lives in ~/.claude-accounts/settings.json. Switching is done by a live cs screen; with several
-# screens open, only the one holding auto.lock acts. Every move is appended to auto-switch.log.
+# The on/off setting lives in ~/.claude-accounts/settings.json. Switching is done by a live cs screen or a worker; when
+# several run, only the one holding auto.lock acts. Every move is appended to auto-switch.log.
 
 def load_settings():
     try:
@@ -1801,10 +1808,10 @@ def tty_name():
 
 
 class AutoLock:
-    """The one live screen in charge of auto-switch — flock on auto.lock (released automatically when the process dies)."""
+    """The one live screen or worker in charge of auto-switch — flock on auto.lock (released automatically when the process dies)."""
 
-    def __init__(self):
-        self.fd = None
+    def __init__(self, who=None):
+        self.fd, self.who = None, who
 
     def acquire(self):
         if self.fd is not None:
@@ -1821,7 +1828,7 @@ class AutoLock:
             return False
         with contextlib.suppress(OSError):
             os.ftruncate(fd, 0)
-            os.write(fd, f'{os.getpid()} {tty_name()}\n'.encode())
+            os.write(fd, f'{os.getpid()} {self.who or tty_name()}\n'.encode())
         self.fd = fd
         return True
 
@@ -1833,7 +1840,7 @@ class AutoLock:
 
 
 def auto_holder():
-    """The cs screen in charge of auto-switch → 'pid 1234 · pts/3' (None when there is none)."""
+    """The cs in charge of auto-switch → 'pid 1234 · pts/3', a worker 'pid 1234 · worker' (None when there is none)."""
     try:
         fd = os.open(AUTO_LOCK_PATH, os.O_RDONLY)
     except OSError:
@@ -1856,8 +1863,10 @@ def auto_status_line():
         return c('Auto-switch off', '2') + c(' — press a on the live screen (cs) or run cs auto on', '2')
     holder = auto_holder()
     if holder:
-        return c('Auto-switch on', '1;32') + c(f' — the live cs screen ({holder}) is in charge', '2')
-    return c('Auto-switch on', '1;32') + c(' — but no live cs screen is open, so nothing moves right now. Keep cs or cs keep running.', '33')
+        who = 'background worker' if holder.endswith(' · worker') else 'live cs screen'
+        return c('Auto-switch on', '1;32') + c(f' — the {who} ({holder}) is in charge', '2')
+    return c('Auto-switch on', '1;32') + c(' — but no live cs screen or worker is running, so nothing moves right now. '
+                                           'Keep cs or cs keep running, or let the OpenClaw plugin do it (see the README).', '33')
 
 
 def keep():
@@ -1989,7 +1998,7 @@ class Worker(threading.Thread):
         """→ ('fetched', job, collect() result, fetch time, messages, auto-switch info or None)"""
         with vault_lock():
             if job[0] == 'fetch':
-                return ('fetched', job, collect(job[1]), time.time(), [], None)
+                return ('fetched', job, collect(*job[1:]), time.time(), [], None)
             if job[0] == 'auto':
                 return self.auto(job)
             entries, oauth, live, _ = prepare()  # 'switch' — re-check the login at this moment, then swap
@@ -2038,9 +2047,9 @@ class Worker(threading.Thread):
 
 
 class Watch:
-    """State of the live screen — table · cursor · next fetch time per account."""
+    """State of the live screen — table · cursor · next fetch time per account. A worker runs on the same state without drawing it."""
 
-    def __init__(self):
+    def __init__(self, who=None):
         self.entries, self.results = [], {}
         self.fetched, self.due, self.backoff = {}, {}, {}  # key → fetch time · next fetch time · backoff (seconds)
         self.live, self.verified, self.logged_in = None, False, True
@@ -2049,14 +2058,14 @@ class Watch:
         self.inflight = 0
         self.switching = None
         self.loaded = False
-        self.retry_at = 0.0  # when to retry after the first fetch failed
+        self.retry_at = 0.0  # when to retry after the first fetch failed, or to look again while no account is stored
         self.blocked = False  # is the current account out of quota — announced once, when it happens
         self.bell = False
         self.quitting = False
         # auto-switch
         self.auto = auto_enabled()
-        self.auto_lock = AutoLock()
-        self.auto_owner = False   # does this screen hold auto.lock (only one live screen switches)
+        self.auto_lock = AutoLock(who)
+        self.auto_owner = False   # does this screen hold auto.lock (only one live screen or worker switches)
         self.auto_retry_at = 0.0  # when auto-switch is evaluated again
         self.auto_wait = False    # waiting because there was nowhere to go
         self.hist = []            # (time, key, 5-hour used %, weekly used %) — burn rate of the current account
@@ -2121,7 +2130,10 @@ class Watch:
         elif self.auto_owner:
             self.msgs = [c('Auto-switch on', '1;32') + ' — while this screen is open, cs keeps the first-in-line account in use and leaves a draining one just before it runs dry.']
         else:
-            self.msgs = [c('Auto-switch on', '1;32') + ' — another cs screen is already in charge; this one only watches.']
+            self.msgs = [c('Auto-switch on', '1;32') + f' — {self.other_owner()} is already in charge; this one only watches.']
+
+    def other_owner(self):
+        return 'the background worker' if (auto_holder() or '').endswith(' · worker') else 'another cs screen'
 
     def note_sample(self, k, s, t):
         """Collect the current account's values only — to measure its burn rate. Starts over when the current account changes."""
@@ -2197,23 +2209,24 @@ class Watch:
         """Next fetch time — the screen wakes up for it (None when nothing is scheduled)."""
         if self.inflight or self.quitting:
             return None
-        if not self.loaded:
+        if not self.loaded or not self.entries:
             return self.retry_at
         return min((self.due.get(ekey(e), 0) for e in self.entries), default=None)
 
     def schedule(self, worker, now):
         if self.inflight or self.quitting:
             return
-        if not self.loaded:
+        if not self.loaded or not self.entries:
             if now >= self.retry_at:
+                self.retry_at = now + LIVE_EVERY
                 self.submit(worker, 'fetch', None)
             return
         if self.auto_due(now):
             self.submit(worker, 'auto', self.live, self.rates(self.live))
             return
         keys = {ekey(e) for e in self.entries if self.due.get(ekey(e), 0) <= now}
-        if keys:
-            self.submit(worker, 'fetch', keys)
+        if keys:  # a regular lookup takes over what another cs has just fetched; due = 0 (r, a new account) always asks
+            self.submit(worker, 'fetch', keys, {k: (LIVE_EVERY if k == self.live else IDLE_EVERY) / 2 for k in keys if self.due.get(k)})
 
     def next_due(self, k, r, t):
         if r.get('limited'):  # rate limited — Retry-After, else 5 minutes doubling (max 1 hour)
@@ -2254,14 +2267,14 @@ class Watch:
         self.live, self.verified, self.logged_in = live, verified, logged_in
         if live != prev_live:
             self.hist = []
-        self.note_sample(live, (results.get(live) or {}).get('usage'), t)
+        self.note_sample(live, (results.get(live) or {}).get('usage'), (results.get(live) or {}).get('at', t))
         keys = {ekey(e) for e in entries}
         for d in (self.results, self.fetched, self.due, self.backoff):
             for k in [k for k in d if k not in keys]:
                 del d[k]
         for k, r in results.items():
-            self.results[k], self.fetched[k] = r, t
-            self.due[k] = self.next_due(k, r, t)
+            self.results[k], self.fetched[k] = r, r.get('at', t)
+            self.due[k] = self.next_due(k, r, self.fetched[k])
         for k in keys:
             self.due.setdefault(k, 0)  # an account another cs just added is fetched right away
         if self.loaded and live and live != prev_live and live not in results:
@@ -2362,7 +2375,7 @@ class Watch:
             return c('Auto-switch off — press a to keep the first-in-line account in use and leave a draining one just before it runs dry', '2')
         head = c('Auto-switch on', '1;32')
         if not self.auto_owner:
-            return head + c(' — another cs screen is in charge (this one only watches)', '2')
+            return head + c(f' — {self.other_owner()} is in charge (this one only watches)', '2')
         labs = labels_for(self.entries) if self.entries else {}
         if not self.loaded or find_entry(self.entries, self.live) is None:
             return head + c(' — checking the current account', '2')
@@ -2564,6 +2577,84 @@ def watch():
     return 0
 
 
+# ── worker (the live screen's work without a screen) ──────────────────
+
+def work():
+    """cs worker — keeps the stored usage fresh and runs auto-switch while it is on, without a terminal. The OpenClaw plugin keeps one
+    running. Ends on SIGTERM or Ctrl-C, and when the pipe on stdin closes (whoever started it is gone); a lookup that is under way
+    is finished first. Prints a line when it switches, when a job fails and when an account cannot be looked up."""
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    worker, w = Worker(wake_w), Watch('worker')
+    said = {}
+
+    def wake(*_):
+        with contextlib.suppress(OSError):
+            os.write(wake_w, b'!')
+
+    def stop(*_):
+        w.quitting = True
+        wake()
+
+    def say(topic, text):
+        """One line per change — the same problem is not repeated every minute."""
+        if text and text != said.get(topic):
+            try:
+                print(text, flush=True)
+            except OSError:  # nobody reads this any more
+                stop()
+        said[topic] = text
+
+    old = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    mode = os.fstat(0).st_mode
+    fds = [wake_r] + ([0] if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) else [])  # not /dev/null: a service has no parent to watch
+    say('start', f'cs worker started (pid {os.getpid()})')
+    worker.start()
+    give_up = None
+    try:
+        while True:
+            now = time.time()
+            w.sync_auto()
+            w.schedule(worker, now)
+            w.step_codex(now, wake)
+            if w.quitting:
+                give_up = give_up or time.monotonic() + 60
+                if not w.inflight or time.monotonic() > give_up:
+                    break
+            nxt = w.next_event()  # wake up at least every second: cs auto on|off in another terminal takes effect right away
+            ready, _, _ = select.select(fds, [], [], 1.0 if nxt is None else min(1.0, max(0.02, nxt - now)))
+            if 0 in ready and not os.read(0, 1024):
+                fds.remove(0)
+                stop()
+            if wake_r in ready:
+                with contextlib.suppress(BlockingIOError, OSError):
+                    os.read(wake_r, 4096)
+            while True:
+                try:
+                    done = worker.done.get_nowait()
+                except queue.Empty:
+                    break
+                w.msgs = []
+                w.on_done(done, time.time())
+                say('job', w.msgs[0] if w.msgs else '')
+                labs = labels_for(w.entries)
+                for k, r in w.results.items():
+                    say(k, f'{label_of(labs, k)}: {r["error"]}' if r.get('error') else '')
+    finally:
+        worker.jobs.put(None)
+        worker.join(timeout=1)
+        w.auto_lock.release()
+        if w.codex_job:
+            w.codex_job.stop()
+        for sig, fn in old.items():
+            signal.signal(sig, fn)
+        for fd in (wake_r, wake_w):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    return 0
+
+
 def interactive():
     return sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get('TERM', '') not in ('', 'dumb')
 
@@ -2582,12 +2673,13 @@ HELP = f"""cs — Claude subscription accounts: remaining usage + switching (the
   cs auto [on|off] show, enable or disable auto-switch (same as a on the live screen)
   cs dashboard --session KEY [--tab ID]   pin the optional OpenClaw dashboard (see README)
   cs keep         run the live screen inside tmux — survives closed windows and dropped SSH sessions (run again to re-attach)
+  cs worker       the live screen's work without a screen — the OpenClaw plugin keeps one running, so no terminal has to stay open
   cs help         this help
 
-auto-switch: while a live cs screen is open it keeps the first-in-line account (soonest weekly reset) in use, and leaves a
+auto-switch: while a live cs screen or a worker runs it keeps the first-in-line account (soonest weekly reset) in use, and leaves a
          draining account just before it runs dry (≤{AUTO_FLOOR:g}% left, or draining fast enough to hit 0 before the next check)
          for the next account in line. It never moves onto an account with extra usage enabled, or one with ≤{AUTO_MIN:g}% left.
-         Nothing moves while no screen is open — keep one running with cs keep. Log: ~/.claude-accounts/auto-switch.log
+         Nothing moves while neither runs — use the OpenClaw plugin or cs keep. Log: ~/.claude-accounts/auto-switch.log
 
 codex:   when OpenClaw runs on this machine, the row under the accounts is the ChatGPT/Codex subscription its agents use. It is only
          shown — OpenClaw keeps that login itself, so cs cannot switch it. CS_OPENCLAW_BIN=off hides the row.
@@ -2623,6 +2715,8 @@ def main(argv):
         return 0
     if args and args[0] == 'keep':
         return keep()
+    if args == ['worker']:
+        return work()  # like the live screen: the vault lock is taken per job only
     if args and args[0] in ('rm', 'remove', 'del', 'delete'):
         return remove(args[1:])  # takes the vault lock itself (not while the picker waits for keys)
     if not args and interactive():

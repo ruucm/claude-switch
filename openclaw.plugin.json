@@ -1,7 +1,7 @@
 {
   "id": "claude-switch",
   "name": "Claude Switch",
-  "description": "Read local subscription limits and change the shared Claude login. Requires operator.admin.",
+  "description": "Keep Claude subscription limits fresh, run auto-switch in the background and show both on a dashboard. Requires operator.admin.",
   "activation": {
     "onStartup": true
   },
@@ -57,7 +57,7 @@
       }
     ]
   },
-  "version": "1.0.1",
+  "version": "1.1.0",
   "contracts": {
     "tools": []
   }

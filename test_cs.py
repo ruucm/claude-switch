@@ -232,6 +232,7 @@ class State:
         self.resets = {}  # (email, org) or email → (seconds until the 5-hour reset, seconds until the weekly reset) · None = no reset
         self.usage_calls = {}  # (email, org) → number of usage lookups
         self.limited = {}  # (email, org) → Retry-After seconds — usage lookups answer 429
+        self.token_delay = 0  # seconds between using up a refresh token and answering with the new one
 
     def issue(self, email, org=None):
         who = (email, org or 'o-' + email)
@@ -321,6 +322,7 @@ class Handler(BaseHTTPRequestHandler):
             if who is None:
                 return self._send(400, {'error': 'invalid_grant', 'error_description': 'Refresh token not found or invalid'})
             at, rt = S.issue(*who)
+            time.sleep(S.token_delay)
             return self._send(200, {'access_token': at, 'refresh_token': rt, 'expires_in': 28800,
                                     'refresh_token_expires_in': 2592000, 'scope': body.get('scope', ''),
                                     'account': {'email_address': who[0]},
@@ -1080,7 +1082,7 @@ print('Login successful.')
     p = run('auto')
     check('Auto-switch off' in p.stdout, 'cs auto → off')
     p = run('auto', 'on')
-    check('Auto-switch on' in p.stdout and 'no live cs screen is open' in p.stdout and jload(set_path).get('autoSwitch') is True,
+    check('Auto-switch on' in p.stdout and 'no live cs screen or worker is running' in p.stdout and jload(set_path).get('autoSwitch') is True,
           'cs auto on → on · warns that nothing moves without a screen · settings.json')
     t = atui()
     f = t.wait(lambda f: four(f) and '→ dean' in f, 20) or ''
@@ -1172,7 +1174,7 @@ print('Login successful.')
     t2.send('q')
     rc, raw = t2.finish()
     after = strip_ansi(raw.split('\x1b[?1049l')[-1])
-    check(rc == 0 and 'no live cs screen is open' in after, 'after quitting: on, but no screen is open')
+    check(rc == 0 and 'no live cs screen or worker is running' in after, 'after quitting: on, but no screen is open')
     p = run('auto', 'off')
     check('Auto-switch off' in p.stdout and jload(set_path).get('autoSwitch') is False, 'cs auto off')
     check(oct(os.stat(set_path).st_mode & 0o777) == '0o600' and oct(os.stat(log_path).st_mode & 0o777) == '0o600',
@@ -1594,6 +1596,139 @@ sys.exit(m['rc'])
     os.kill(t.p.pid, signal.SIGHUP)
     t.finish()
     check(gone(hung), 'the terminal goes away (SIGHUP) → the openclaw process is ended as well')
+    check(not any(os.path.exists(x) for x in locks), 'no locks left')
+
+    print('S38 cs worker — no terminal: keeps usage fresh · runs auto-switch · shares lookups with a screen · leaves when its stdin closes')
+
+    class Worker:
+        """cs worker the way the OpenClaw plugin starts it: pipes instead of a terminal."""
+
+        def __init__(self, stdin=subprocess.PIPE, **extra):
+            self.p = subprocess.Popen([sys.executable, '-I', CS, 'worker'], env=dict(aenv, **extra), stdin=stdin,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            self.lines = []
+            self.reader = threading.Thread(target=lambda: self.lines.extend(ln.rstrip('\n') for ln in self.p.stdout), daemon=True)
+            self.reader.start()
+
+        def said(self, text):
+            return any(text in ln for ln in list(self.lines))
+
+        def end(self, how, timeout=10):
+            """→ (exit code, seconds it took)"""
+            t0 = time.time()
+            how()
+            try:
+                self.p.wait(timeout)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
+                return 'still running', time.time() - t0
+            self.reader.join(5)
+            outputs.append('\n'.join(self.lines))
+            return self.p.returncode, time.time() - t0
+
+    def soon(pred, timeout=15):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if pred():
+                return True
+            time.sleep(0.1)
+        return False
+
+    S.extra.clear()
+    S.resets = {(A, ORG_T): (3600, 5 * 86400), (A, 'o-' + A): (2 * 3600, 30 * 3600), (C, OC): (4 * 3600, 3 * 86400)}
+    S.usage.update({A: (5, 60, 62), (C, OC): (10, 20, 30), (A, ORG_T): (25, 40, None)})
+    check(live(home)['refreshToken'] == rt_jay() and 'Auto-switch off' in run('auto', 'off').stdout, 'start: on jay · auto-switch off')
+    bg = Worker()
+    check(soon(lambda: bg.said('cs worker started (pid ')), 'says that it started')
+    S.usage[A] = (7, 60, 62)
+    S.usage[(C, OC)] = (12, 20, 30)
+    check(soon(lambda: vault(home, A)['lastUsage']['session'][0] == 7 and vault(home, C)['lastUsage']['session'][0] == 12),
+          'keeps the stored usage of the current and of idle accounts fresh')
+    at2, rt2 = S.issue(A)
+    write_cred_only(home, at2, rt2)
+    check(soon(lambda: vault(home, A)['claudeAiOauth']['refreshToken'] == rt2), 'claude renews its token → stored without anyone opening cs')
+    S.usage[A] = (99, 60, 62)
+    time.sleep(3)
+    check(live(home)['refreshToken'] == rt2, 'auto-switch off → stays even at 1%')
+    run('auto', 'on')
+    check(soon(lambda: live(home)['refreshToken'] == rt_dean()), 'cs auto on → moves to dean')
+    p = run('auto')
+    check(f'the background worker (pid {bg.p.pid} · worker) is in charge' in p.stdout, f'cs auto → the background worker is in charge ({p.stdout.strip()})')
+    check(soon(lambda: bg.said('auto-switch: jay → dean (jay 5-hour 1% left)')) and any('jay → dean (jay 5-hour 1% left)' in ln for ln in auto_log()[-2:]),
+          'the move is printed and in the log file')
+    t = atui()
+    f = t.wait(lambda f: 'the background worker is in charge (this one only watches)' in f, 20) or ''
+    check(bool(f), 'a live screen next to it only watches')
+    t.send('q')
+    t.finish()
+    outputs.append(t.raw.decode('utf-8', 'replace'))
+    S.limited[(C, OC)] = 1
+    check(soon(lambda: bg.said('dean: rate limited')), 'a failing lookup is reported')
+    n = len(bg.lines)
+    time.sleep(3)
+    check(len(bg.lines) == n, 'and not repeated while it keeps failing')
+    S.limited.clear()
+    rc, took = bg.end(bg.p.stdin.close)
+    check(rc == 0 and took < 5, f'stdin closes (the Gateway is gone) → it leaves ({rc} · {took:.1f}s)')
+    check('no live cs screen or worker is running' in run('auto').stdout, 'auto.lock is free again')
+    run('auto', 'off')
+
+    slow = {'CS_INTERVAL': '2', 'CS_IDLE_INTERVAL': '4'}
+    bg = Worker(**slow)
+    t = Tui(dict(aenv, **slow))
+    tuis.append(t)
+    check(bool(t.wait(lambda f: len(screen_rows(f)) == 3, 20)), 'a screen and a worker side by side')
+    t.idle(3)
+    calls, t0 = dict(S.usage_calls), time.time()
+    t.idle(12)
+    took = time.time() - t0
+    made = {who: S.usage_calls.get(who, 0) - calls.get(who, 0) for who in ((C, OC), (A, 'o-' + A), (A, ORG_T))}
+    check(took / 2 * 0.5 <= made[(C, OC)] <= took / 2 * 1.35 and made[(A, 'o-' + A)] <= took / 4 * 1.35 + 1,
+          f'they share their lookups: in {took:.0f}s {made[(C, OC)]} for the current account, {made[(A, "o-" + A)]} and {made[(A, ORG_T)]} for idle ones (each alone: {took / 2:.0f} and {took / 4:.0f})')
+    n = S.usage_calls[(C, OC)]
+    t.send('r')
+    t.idle(0.8)
+    check(S.usage_calls[(C, OC)] > n, 'r on the screen still asks right away')
+    t.send('q')
+    t.finish()
+    outputs.append(t.raw.decode('utf-8', 'replace'))
+    rc, took = bg.end(lambda: bg.p.send_signal(signal.SIGTERM))
+    check(rc == 0 and took < 5, f'SIGTERM → it leaves ({rc} · {took:.1f}s)')
+
+    path, je = vault_find(home, A, 'o-' + A)
+    before = je['claudeAiOauth']['refreshToken']
+    je['claudeAiOauth']['expiresAt'] = 1  # idle jay must be renewed at the next lookup
+    json.dump(je, open(path, 'w'))
+    S.token_delay = 2
+    n = S.refresh_calls
+    bg = Worker()
+    check(soon(lambda: S.refresh_calls > n), 'an idle login is being renewed …')
+    rc, took = bg.end(bg.p.stdin.close)
+    S.token_delay = 0
+    after = jload(path)['claudeAiOauth']['refreshToken']
+    check(rc == 0 and after != before and after in S.rt and took > 1, f'… stopping waits until the renewed token is stored ({took:.1f}s)')
+
+    bg = Worker(stdin=subprocess.DEVNULL)
+    check(soon(lambda: bg.said('started')) and not soon(lambda: bg.p.poll() is not None, 2), 'run as a service (stdin is /dev/null) → it stays')
+    rc, _ = bg.end(lambda: bg.p.send_signal(signal.SIGINT))
+    check(rc == 0, 'Ctrl-C → it leaves')
+
+    class Jobs:
+        def __init__(self):
+            self.jobs = self
+            self.got = []
+
+        def put(self, job):
+            self.got.append(job)
+
+    wch, jobs = m.Watch(), Jobs()
+    wch.schedule(jobs, 1000)
+    wch.inflight, wch.loaded = 0, True  # the first look found no account at all
+    wch.schedule(jobs, 1001)
+    due = wch.next_event()
+    wch.schedule(jobs, due)
+    check(jobs.got == [('fetch', None)] * 2 and due == 1000 + m.LIVE_EVERY, 'nothing stored yet → looks again once per interval, so a first login is found')
     check(not any(os.path.exists(x) for x in locks), 'no locks left')
 
     print('S33 no token ever appears in the output')

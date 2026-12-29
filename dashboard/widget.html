@@ -124,7 +124,13 @@
     unavailable:L('Could not verify usage. Check cs.','사용량 확인 실패. cs 상태를 확인해 줘.')
   };
   const check = L('Check the plugin, widget grant and admin access.','플러그인, 위젯 권한과 관리자 접속을 확인해 줘.');
-  const run = L('Keep cs running (cs keep) for fresh limits and automatic switching.','사용량 갱신과 자동 전환에는 실행 중인 cs가 필요해. 터미널에서 cs keep으로 유지할 수 있어.');
+  // Without the plugin a terminal does the work; with it the plugin's background worker does.
+  function upkeep(row) {
+    if(read) return (data.auto&&!data.running)||row?.stale ? L('Keep cs running (cs keep) for fresh limits and automatic switching.','사용량 갱신과 자동 전환에는 실행 중인 cs가 필요해. 터미널에서 cs keep으로 유지할 수 있어.') : '';
+    if(!data.worker) return L('The background updates are not running. They restart by themselves; if this stays, check the Gateway log.','백그라운드 갱신이 멈춰 있어. 저절로 다시 시작해. 계속 이러면 게이트웨이 로그를 확인해 줘.');
+    if(data.rows.length&&!row) return L('Checking whose login this is. This usually takes under a minute.','지금 로그인이 어느 계정인지 확인하는 중이야. 보통 1분 안에 끝나.');
+    return row?.stale ? L('Usage is delayed. It is retried automatically.','사용량 조회가 늦어지고 있어. 자동으로 다시 시도해.') : '';
+  }
   const nextLabel = L('Next candidate','다음 후보'), week = L('Weekly left','주간 잔여'), five = L('5-hour','5시간');
   const on = L('Auto on','자동 전환 켜짐'), off = L('Auto off','자동 전환 꺼짐');
   let data = boot.snapshot, expanded = false, busy = false, failed = false, pending = null, notice = '';
@@ -323,9 +329,9 @@
     if(notice) hints.push(notice);
     if(failed) hints.push(check);
     if(!data.rows.length) hints.push(L('No seats. Run cs add.','저장된 계정이 없어. cs add로 등록해 줘.'));
-    else if(!row) hints.push(errors.unverified);
-    if((data.auto&&!data.running)||row?.stale) hints.push(run);
-    $('alert').textContent=hints.join(' ');
+    else if(!row) hints.push(errors.unverified+'.');
+    if(!failed) hints.push(upkeep(row));
+    $('alert').textContent=hints.filter(Boolean).join(' ');
     $('asof').textContent=(read?L('Read-only snapshot','조회 전용'):L('Live · 30 s','30초마다 갱신'))+' · '+stamp(data.now)+' · '+date.resolvedOptions().timeZone+L(' · — not reported',' · — 정보 없음');
   }
   function ask(target) {
@@ -339,7 +345,7 @@
         '같은 로그인을 쓰는 모든 Claude 작업에 적용돼. 진행 중인 요청은 기존 계정에서 끝날 수 있어.')+
       (/^(Team|Enterprise)/.test(target.plan)?L(' Team policies apply.',' 팀 정책이 적용돼.'):''):
       data.auto?L('Keep the current login until you select another.','직접 바꾸기 전까지 현재 계정을 유지해.'):
-      L('cs may switch immediately to a seat with an earlier reset. ','cs가 초기화가 빠른 계정으로 바로 바꿀 수 있어. ')+run;
+      L('cs may switch immediately to a seat with an earlier reset.','cs가 초기화가 빠른 계정으로 바로 바꿀 수 있어.');
     $('yes').textContent=target ? data.auto?L('Turn auto off & switch','자동 전환 끄고 선택'):L('Switch','전환'):
       data.auto?L('Turn off','끄기'):L('Turn on','켜기');
     $('ask').hidden=false; $('no').focus({preventScroll:true}); $('ask').scrollIntoView({block:'nearest'});
@@ -371,8 +377,10 @@
         notice=errors[next?.error]||L('Change not confirmed.','변경을 확인하지 못했어.');
       } else {
         data=next; failed=false;
-        if(req) notice=L('Applied.','적용했어.');
-
+        if(req) {
+          notice=L('Applied.','적용했어.');
+          setTimeout(()=>sync(),2500); // by then the worker follows a changed auto setting
+        }
       }
     } catch {
       failed=true;
