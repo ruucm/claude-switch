@@ -1,6 +1,6 @@
 {
   "name": "claude-switch",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Optional OpenClaw plugin for claude-switch: background worker and dashboard",
   "license": "MIT",
@@ -20,7 +20,7 @@
       "./dist/index.js"
     ],
     "compat": {
-      "pluginApi": ">=2026.12.10"
+      "pluginApi": ">=2026.12.1"
     }
   },
   "devDependencies": {

@@ -92,7 +92,7 @@ Gateway runs, so `cs` does not have to stay open in a terminal. The terminal wor
 ### Quick start
 
 On the Gateway machine, use the **same OS user, HOME, Claude configuration and vault** as the Claude CLI.
-You need a local OpenClaw Gateway with dashboard bindings and actions (2026.12.10 or later), a Control UI
+You need a local OpenClaw Gateway with dashboard bindings and actions (2026.12.1 or later), a Control UI
 administrator, and `python3` on the Gateway's PATH. Use a trusted private board. Review the code first, then:
 
 ```sh
