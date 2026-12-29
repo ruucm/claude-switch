@@ -126,8 +126,13 @@ Use `--lang ko` for Korean or `--lang en` for English (default: browser language
   cache-based estimate; the worker checks fresh data before switching. Fable is not a separate trigger.
 - **Refresh** reads local state, not provider APIs. Visible live widgets read every 30 seconds. The live
   screen normally samples the active login each minute and other logins and Codex every five minutes.
-  Check the sample times: a dash is unknown, not zero. The estimated weighted total excludes Codex and
-  is hidden if the Claude data is incomplete. Codex is always **view only**.
+  Check the sample times: a dash is unknown, not zero. Countdown times are relative to the displayed
+  snapshot time. The earliest weekly reset applies only to the named account.
+- **Weekly usage** shows estimated Claude usage and remaining capacity across accounts, with one Max 20x
+  week = 100 units. A 5x week is about 28.6 units by default. Use the same `CS_WEEK_RATIO` when pinning
+  and running the Gateway. Delayed samples are labeled and counted only until their known weekly
+  reset. Partial totals show how many accounts were counted; missing or unweighted limits are
+  excluded. Codex is separate and always **view only**.
 
 ### No plugin? Pin a read-only snapshot
 

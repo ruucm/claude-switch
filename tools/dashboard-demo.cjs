@@ -41,6 +41,11 @@ const mock='<script>('+mockHost.toString()+')('+JSON.stringify(data)+')</script>
       await page.setContent(style+(snapshot?'':mock)+html.replace('/*BOOT*/null',JSON.stringify({lang,snapshot:snapshot?data:null})));
       await page.waitForSelector('#cs-list .seat.current');
       assert.equal(await page.locator('.seat:not(.labels)').count(),3);
+      assert.equal(await page.locator('#cs-usage .usage-used b').innerText(),lang==='ko'?'24.6% 사용':'24.6% used');
+      assert.equal(await page.locator('#cs-usage .usage-left .small').innerText(),'323.3 / 428.6');
+      assert.equal(await page.locator('#cs-usage .eta').innerText(),lang==='ko'?'4시간 후':'In 4h');
+      assert.equal(await page.locator('#cs-summary .eta').last().innerText(),lang==='ko'?'5일 3시간 후':'In 5d 3h');
+      assert.match(await page.locator('.current .used').innerText(),/64%.*64 \/ 100/);
       await page.click('#cs-more');
       assert.equal(await page.locator('.seat:not(.labels)').count(),5);
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('#cs-board').scrollWidth<=document.querySelector('#cs-board').clientWidth+1));
@@ -62,6 +67,17 @@ const mock='<script>('+mockHost.toString()+')('+JSON.stringify(data)+')</script>
         assert.equal(await page.evaluate(()=>sent[1].op),'auto-on');
         await page.click('#cs-auto'); await page.click('#cs-yes');
         assert.equal(await page.evaluate(()=>sent[2].op),'auto-off');
+        // Advance the clock past a reset, and simulate one delayed sample.
+        await page.evaluate(async()=>{
+          const s=await openclaw.data.read('claude-switch.snapshot');
+          s.total=null; s.now+=4*3600000; s.rows[0].week.left=null; s.rows[2].stale=true;
+        });
+        await page.click('#cs-retry');
+        assert.match(await page.locator('#cs-usage .tag').innerText(),/4\/5/);
+        assert.match(await page.locator('#cs-usage .delayed').innerText(),/carol/);
+        assert.match(await page.locator('#cs-usage .usage-used b').innerText(),/^12\.6%/);
+        assert.equal(await page.locator('#cs-usage .eta').innerText(),lang==='ko'?'22시간 후':'In 22h');
+        assert.equal(await page.locator('#cs-summary .eta').first().innerText(),lang==='ko'?'22시간 후':'In 22h');
         await page.evaluate(()=>{openclaw.data.read=()=>Promise.reject(Error())});
         await page.click('#cs-retry');
         await page.waitForSelector('#cs-auto:disabled');

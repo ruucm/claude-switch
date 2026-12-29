@@ -48,6 +48,21 @@
 #cs-board .foot {margin:7px 0 1px;font-size:11px}
 #cs-board .stat {margin:2px 0}
 #cs-board .short {font-size:10px;color:var(--sub);display:block}
+#cs-board .usage {border:1px solid var(--line);border-radius:13px;padding:12px 16px;margin-bottom:10px}
+#cs-board .usage .figures {margin:9px 0 7px;gap:5px}
+#cs-board .usage .figures b {font-size:21px;line-height:1.2;letter-spacing:-.6px}
+#cs-board .usage .usage-left {text-align:right}
+#cs-board .usage .delayed {overflow-wrap:anywhere}
+#cs-board .usage .meter {height:8px;margin-bottom:8px;--brand:#8670ce}
+#cs-board .usage-used b {color:color-mix(in srgb,#8670ce 65%,currentColor)}
+#cs-board .usage .soon {border-top:1px solid var(--line);margin-top:9px;padding-top:8px;overflow-wrap:anywhere}
+#cs-board .eta {font-weight:650;color:var(--ink);white-space:nowrap}
+#cs-board .reset {display:flex;flex-wrap:wrap;align-items:baseline;gap:3px 7px}
+#cs-board .used {font-size:11px;color:var(--sub);line-height:1.4}
+#cs-board .meter-wrap .flex {flex-wrap:nowrap}
+#cs-board .slot {display:block}
+#cs-board .kpi .reset {border-top:1px solid var(--line);padding-top:7px;margin-top:auto}
+#cs-board .kpi .reset .sample {margin-left:auto}
 @container(max-width:680px){
   #cs-board .seat,#cs-board .seat.read {grid-template-columns:minmax(88px,1fr) minmax(76px,.85fr) auto;gap:4px 8px;padding:9px 4px}
   #cs-board .wide,#cs-board .labels {display:none}
@@ -56,14 +71,21 @@
   #cs-board .kpi {padding:10px 12px;gap:6px}
   #cs-board .big {font-size:24px}
   #cs-board .seat.read .meter-wrap {grid-column:2/-1}
+  #cs-board .usage {padding:10px 12px}
+  #cs-board .seat .narrow .reset {margin-top:3px}
+  #cs-board .seat .eta {font-size:12px}
+  #cs-board .seat:not(.read) {grid-template-columns:minmax(85px,1fr) minmax(110px,.85fr) 62px}
+  #cs-board .seat .act {justify-self:end}
 }
 @container(max-width:360px){
+  #cs-board .usage .figures b {font-size:17px}
   #cs-board .seat:not(.read) {grid-template-columns:1fr auto}
   #cs-board .seat:not(.read) .meter-wrap {grid-column:1;grid-row:2}
   #cs-board .seat:not(.read) .act {grid-column:2;grid-row:1/3}
 }
 </style>
 <section id="cs-board" aria-label="Claude &amp; Codex">
+  <div id="cs-usage" class="usage" hidden></div>
   <div id="cs-summary" class="cards"></div>
   <div id="cs-alert" role="status" class="notice">Claude Switch…</div>
   <div id="cs-panel" hidden>
@@ -124,6 +146,82 @@
     track.setAttribute('aria-hidden','true');
     add(track,'i','').style.width=(w?.left??0)+'%';
   }
+  const fmt = n => Number(n.toFixed(1)).toString();
+  const fiveCap = boot.fiveCap ?? 100/3.5;
+  function capacity(row) {
+    if (/ 20x$/.test(row.plan)) return 100;
+    if (/ 5x$/.test(row.plan)) return fiveCap;
+    return null;
+  }
+  function spent(row) {
+    if (row?.week?.left == null) return L('Usage unknown','사용량 미확인');
+    const pct=100-row.week.left, cap=capacity(row);
+    return pct+L('% used','% 사용')+(cap ? ' ('+fmt(cap*pct/100)+' / '+fmt(cap)+')' : '');
+  }
+  function until(t) {
+    if (!t) return '—';
+    const ms=t-data.now;
+    if (ms<=0) return L('Awaiting update','갱신 대기');
+    if (ms<60000) return L('In <1 min','1분 이내');
+    const m=Math.floor(ms/60000), d=Math.floor(m/1440), h=Math.floor(m/60)%24;
+    const parts=[d&&d+L('d','일'),h&&h+L('h','시간'),m%60&&(m%60)+L('m','분')];
+    return L('In ','')+parts.filter(Boolean).join(' ')+L('',' 후');
+  }
+  function resetLine(parent,t,label) {
+    const line=add(parent,'div','reset small');
+    if (label) add(line,'span','',label);
+    add(line,'span','eta',until(t));
+    if (t) add(line,'span','',stamp(t));
+    return line;
+  }
+  function aggregate() {
+    const box=$('usage'), n=data.rows.length;
+    box.replaceChildren();
+    box.hidden=!n;
+    if (!n) return;
+    let used=0, cap=0, count=0;
+    const delayed=[];
+    for(const r of data.rows) {
+      const c=capacity(r);
+      if(!c || r.week?.left==null || (r.week.reset && r.week.reset<=data.now) || (r.stale && !r.week.reset)) continue;
+      if(r.stale) delayed.push(r.name);
+      used+=c*(100-r.week.left)/100; cap+=c; count++;
+    }
+    const full=count===n;
+    const title=add(box,'div','flex between');
+    add(title,'b','head',full ? L('Claude · Weekly usage','Claude 전체 주간 사용량') : L('Claude · Partial weekly usage','Claude 주간 사용량 (일부 집계)'));
+    add(title,'span','tag '+(full?'ghost':'warn'),full ? n+L(' seats · est.','개 계정 기준 · 추정') :
+      count+'/'+n+L(' seats · est.','개 집계 · 추정'));
+    // The live Gateway may use a different CS_WEEK_RATIO from the pinning shell.
+    const local=cap ? 100*used/cap : null;
+    const mismatch=full && data.total!=null && Math.abs(100-data.total-local)>.50001;
+    const pct=mismatch ? 100-data.total : local;
+    if(pct!=null) {
+      const stats=add(box,'div','flex between figures');
+      for(const left of [false,true]) {
+        const stat=add(stats,'div',left?'usage-left':'usage-used');
+        add(stat,'b','',fmt(left?100-pct:pct)+'%'+(left?L(' left',' 남음'):L(' used',' 사용')));
+        if(!mismatch) add(stat,'div','small',fmt(left?cap-used:used)+' / '+fmt(cap));
+      }
+      bar(box,{left:pct});
+      if(!mismatch) add(box,'div','small',L('Weekly units: Max 20x = 100, 5x ≈ ','주간 한도 환산 기준: Max 20x = 100, 5x ≈ ')+fmt(fiveCap));
+    }
+    if(delayed.length) add(box,'div','small warn delayed',L('Last known usage included for: ','갱신 지연으로 마지막 조회값 포함: ')+delayed.join(', '));
+    if(!full) add(box,'div','small warn',L('Missing or unweighted seats excluded: ','한도 미확인 또는 환산 불가로 제외: ')+(n-count)+L('','개'));
+    const first=data.rows.filter(r=>r.week?.reset>data.now).sort((a,b)=>a.week.reset-b.week.reset)[0];
+    if(first) resetLine(box,first.week.reset,L('Next reset · ','가장 빠른 초기화 · ')+first.name).classList.add('soon');
+  }
+  const weeklyReset=L('Weekly reset','주간 초기화');
+  function secondary(row) {
+    const parts=[];
+    for(const [key,label] of [['fable','Fable'],['short',five]]) {
+      const item=row[key];
+      if(!item) continue;
+      const reset=item.reset && (key==='short'||item.reset!==row.week?.reset);
+      parts.push([item,label+' '+text(item)+L(' left',' 잔여')+(reset?' ↻ '+until(item.reset)+' ('+hm(item.reset)+')':'')]);
+    }
+    return parts;
+  }
   function metric(row, isClaude) {
     const box=add($('summary'),'div','kpi');
     if(!isClaude) box.style.setProperty('--brand','#239e8a');
@@ -148,23 +246,24 @@
     add(quota,'span','big '+tone(row?.week),text(row?.week));
     bar(box,row?.week);
     const detail=add(box,'div','flex between small');
-    if(row?.fable) add(detail,'span',tone(row.fable),'Fable '+text(row.fable));
-    if(row?.short) add(detail,'span',tone(row.short),five+' '+text(row.short)+(row.short.reset?' ↻ '+hm(row.short.reset):''));
+    if(row) {
+      add(detail,'span','',spent(row));
+      for(const [item,label] of secondary(row)) add(detail,'span',tone(item),label);
+    }
     if(isClaude && data.auto) {
       const next=data.rows.find(r=>r.id===data.next);
       add(detail,'span','',nextLabel+' → '+(next?.name||'—'));
     }
     if(row) {
-      const foot=add(box,'div','flex between small');
-      add(foot,'span','',L('Resets ','주간 초기화 ')+stamp(row.week?.reset));
-      add(foot,'span',row.stale?'warn':'',(row.stale?errors.stale+' · ':'')+L('As of ','조회 ')+(row.stale?stamp(row.at):hm(row.at)));
+      const foot=resetLine(box,row.week?.reset,weeklyReset);
+      add(foot,'span','sample'+(row.stale?' warn':''),(row.stale?errors.stale+' · ':'')+L('As of ','조회 ')+(row.stale?stamp(row.at):hm(row.at)));
     }
   }
   function drawList() {
     $('list').replaceChildren();
     const listClass='seat'+(read?' read':'');
     const head=add($('list'),'div',listClass+' labels');
-    const headings=[L('Account','계정'),week,'Fable',five,L('Weekly reset','주간 초기화')];
+    const headings=[L('Account','계정'),week,'Fable',five,weeklyReset];
     headings.forEach((h,i)=>add(head,i?'span':'div','',h));
     let visible=0;
     for(const [i,r] of data.rows.entries()) {
@@ -179,14 +278,20 @@
       else if(candidate) add(name,'span','tag',L('Next','후보'));
       if(r.blocked) add(name,'span','warn',errors[r.blocked]);
       add(left,'div','small wide',r.plan);
-      const w=add(line,'div','flex meter-wrap');
+      const wrap=add(line,'div','meter-wrap'), w=add(wrap,'div','flex');
       bar(w,r.week);add(w,'span','num '+tone(r.week),text(r.week));
+      add(wrap,'div','used',spent(r));
       for(const item of [r.fable,r.short]) {
         const cell=add(line,'span','wide '+tone(item),text(item));
         if(item?.reset) cell.title=stamp(item.reset);
-        if(item && item===r.short && item.reset) add(cell,'span','short',hm(item.reset));
+        if(item?.reset && (item===r.short || item.reset!==r.week?.reset)) {
+          add(cell,'span','short',until(item.reset));
+          add(cell,'span','short',hm(item.reset));
+        }
       }
-      add(line,'span','small wide',stamp(r.week?.reset));
+      const reset=add(line,'span','wide');
+      add(reset,'span','slot eta',until(r.week?.reset));
+      if(r.week?.reset) add(reset,'span','slot small',stamp(r.week.reset));
       if(!read) {
         if(current) add(line,'span','act','✓');
         else {
@@ -195,8 +300,8 @@
           if(r.blocked || !data.live) pick.disabled=true;
         }
       }
-      const details=[r.plan,r.fable?'Fable '+text(r.fable):'',r.short?five+' '+text(r.short)+(r.short.reset?' ↻ '+hm(r.short.reset):''):'', '↻ '+stamp(r.week?.reset)];
-      add(line,'span','small narrow',details.filter(Boolean).join(' · '));
+      const details=add(line,'div','small narrow',[r.plan,...secondary(r).map(([,label])=>label)].join(' · '));
+      resetLine(details,r.week?.reset,weeklyReset);
     }
     const more=$('more');
     more.hidden=!expanded && visible===data.rows.length;
@@ -206,12 +311,13 @@
   function draw() {
     if(!data) return;
     const row=active();
+    aggregate();
     $('summary').replaceChildren();
     metric(row,true);
     if(data.codex) metric(data.codex,false);
     $('panel').hidden=!data.rows.length;
     $('left').textContent=L('Claude limits remaining','Claude 계정별 잔여량');
-    $('order').textContent=(data.total!=null ? L('Est. weekly total ','주간 합산 약 ')+data.total+'% · ':'')+L('Soonest reset first','초기화 빠른 순');
+    $('order').textContent=L('Soonest reset first','초기화 빠른 순');
     drawList();
     const hints=[];
     if(notice) hints.push(notice);

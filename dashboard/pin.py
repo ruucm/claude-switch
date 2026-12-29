@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -31,7 +32,10 @@ def rpc(method, params):
 
 def document(lang, data=None):
     template = (HERE / 'widget.html').read_text(encoding='utf-8')
-    boot = json.dumps({'lang': lang, 'snapshot': data}, separators=(',', ':')).replace('<', r'\u003c')
+    # Use the same estimate as the CLI (including CS_WEEK_RATIO), without reading the vault.
+    ratio = runpy.run_path(str(HERE.parent / 'cs.py'))['WEEK_RATIO']
+    boot = json.dumps({'lang': lang, 'snapshot': data, 'fiveCap': 100 / ratio},
+                      separators=(',', ':')).replace('<', r'\u003c')
     assert template.count('/*BOOT*/null') == 1
     return template.replace('/*BOOT*/null', boot)
 
