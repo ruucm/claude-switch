@@ -89,6 +89,19 @@ const mock='<script>('+mockHost.toString()+')('+JSON.stringify(data)+')</script>
         assert.match(await says({worker:false}),lang==='ko'?/백그라운드 갱신이 멈춰/:/background updates are not running/);
         assert.match(await says({worker:true,live:null}),lang==='ko'?/어느 계정인지 확인하는 중/:/Checking whose login/);
         assert.doesNotMatch(await says({live:rows[1].id}),/cs keep|확인|Check/);
+        // The same board on a machine whose pool belongs to another user: no buttons, the pool's own cs does the work.
+        const same=await page.evaluate(async()=>structuredClone(await openclaw.data.read('claude-switch.snapshot')));
+        assert.doesNotMatch(await says({pool:true,readonly:true,auto:true,running:true}),/./);
+        assert.equal(await page.locator('.act,button#cs-auto').count(),0);
+        assert.match(await page.locator('#cs-asof').innerText(),lang==='ko'?/보기 전용/:/view only/);
+        assert.match(await page.locator('#cs-summary .kpi').first().innerText(),lang==='ko'?/자동 전환 켜짐/:/Auto on/);
+        assert.match(await says({worker:false,running:false}),lang==='ko'?/계정 풀을 갱신하는 cs가 멈췄어/:/keeps this pool up to date has stopped/);
+        await page.evaluate(()=>{window.good=openclaw.data.read;openclaw.data.read=async()=>({error:'pool'})});
+        await page.click('#cs-retry');
+        await page.waitForFunction(()=>/board/.test(document.querySelector('#cs-alert').textContent));
+        await page.evaluate(()=>{openclaw.data.read=window.good});
+        assert.equal(await says({...same,pool:undefined,readonly:undefined}),'');
+        assert.ok(await page.locator('.act').count()>0);
         await page.evaluate(()=>{openclaw.data.read=()=>Promise.reject(Error())});
         await page.click('#cs-retry');
         await page.waitForSelector('#cs-auto:disabled');

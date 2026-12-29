@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { registerDashboard, registerWorker } from './methods.mjs';
+import { poolOf, registerDashboard, registerWorker } from './methods.mjs';
 
 const cli = fileURLToPath(new URL('../cs.py', import.meta.url));
 const bridge = fileURLToPath(new URL('bridge.py', import.meta.url));
@@ -18,9 +18,9 @@ Object.assign(process.env,{HOME:home, CS_VAULT_DIR:join(home,'vault'), CLAUDE_CO
                            OPENCLAW_GATEWAY_TOKEN:'secret', ANTHROPIC_API_KEY:'secret', CS_API_BASE:'http://127.0.0.1:9'});
 after(()=>rmSync(home,{recursive:true,force:true}));
 
-function plugin(expected, rootDir, options) {
+function plugin(expected, rootDir, options, pluginConfig) {
   const methods=new Map(), services=[], log=[], health=[];
-  const api={rootDir, registerGatewayMethod:(name,handler,opts)=>methods.set(name,{handler,...opts}), registerService:s=>services.push(s)};
+  const api={rootDir, pluginConfig, registerGatewayMethod:(name,handler,opts)=>methods.set(name,{handler,...opts}), registerService:s=>services.push(s)};
   const running=registerWorker(api, expected, options);
   registerDashboard(api, expected, running);
   const ctx={logger:{info:m=>log.push(m), warn:m=>log.push(m)},
@@ -155,4 +155,57 @@ test('stopping does not wait forever and does not kill a worker that is still bu
   assert.ok(Date.now()-t0<800);
   assert.equal(existsSync(mark),false);
   assert.ok(await until(()=>existsSync(mark)));
+});
+
+// A pool of another user: a file to read and, optionally, one command for changes.
+function pool(name, change={}, apply) {
+  const board=join(home,name+'.json');
+  const doc={schema:1, now:Date.now(), rows:[{id:'a'.repeat(24),name:'nico',plan:'Max 20x',stale:false,blocked:null},
+                                            {id:'b'.repeat(24),name:'leo',plan:'Max 20x',stale:false,blocked:'empty'}],
+             auto:true, running:true, live:'a'.repeat(24), next:null, version:'c'.repeat(24), total:50, codex:null, ...change};
+  writeFileSync(board,JSON.stringify(doc));
+  return {board, doc, p:plugin(real, join(home,'nowhere'), undefined, {board, ...(apply?{apply}:{})})};
+}
+
+test('a pool is read from its file, starts no worker and is view only without a command', async () => {
+  const {p}=pool('view');
+  p.start();
+  assert.match(p.log[0],/cs pool: showing .*view\.json \(view only\)/);
+  const {ok,data}=await p.invoke(read,{});
+  assert.equal(ok,true);
+  assert.deepEqual([data.worker,data.running,data.pool,data.readonly],[true,true,true,true]);
+  assert.deepEqual(data.rows.map(r=>r.blocked),[null,'empty']);
+  assert.equal((await p.invoke(write,{version:data.version,op:'auto-off',confirmed:true})).ok,false);
+  assert.equal((await p.invoke(read,{},['operator.read'])).ok,false);
+  await p.stop();
+  assert.equal(poolOf(undefined),null);
+  assert.equal(poolOf({}),null);
+});
+
+test('a pool file nobody rewrites any more is shown as delayed and stopped; an unreadable one is an error', async () => {
+  const {p,board}=pool('old',{now:Date.now()-180000});
+  const {data}=await p.invoke(read,{});
+  assert.deepEqual([data.worker,data.running],[false,false]);
+  assert.ok(Date.now()-data.now<5000);
+  assert.deepEqual(data.rows.map(r=>[r.stale,r.blocked]),[[true,'stale'],[true,'empty']]);
+  for(const text of ['{','{"schema":2}','{"schema":1,"now":1}']) {
+    writeFileSync(board,text);
+    assert.deepEqual(await p.invoke(read,{}),{ok:true,data:{error:'pool'}});
+  }
+  rmSync(board);
+  assert.deepEqual((await p.invoke(read,{})).data,{error:'pool'});
+});
+
+test('a confirmed change to a pool goes to the configured command, without a shell', async () => {
+  const seen=join(home,'seen'), script=join(home,'change.py');
+  writeFileSync(script,`import json,sys\njson.dump([sys.argv[1:],json.load(sys.stdin)],open(${JSON.stringify(seen)},'w'))\nprint(json.dumps({'schema':1,'auto':False,'rows':[]}))\n`);
+  const {p,doc}=pool('full',{},['python3',script,'board','apply; touch x']);
+  assert.equal((await p.invoke(read,{})).data.readonly,false);
+  const req={version:doc.version,op:'auto-off',confirmed:true};
+  assert.deepEqual((await p.invoke(write,req)).data,{schema:1,auto:false,rows:[],worker:true,pool:true,readonly:false});
+  assert.deepEqual(JSON.parse(readFileSync(seen,'utf8')),[['board','apply; touch x'],req]);
+  assert.equal((await p.invoke(write,{...req,confirmed:false})).ok,false);
+  const broken=pool('broken',{},['/does/not/exist']).p;
+  const res=await broken.invoke(write,req);
+  assert.equal(res.ok,false);
 });

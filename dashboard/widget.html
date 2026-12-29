@@ -109,7 +109,8 @@
   const root = document.getElementById('cs-board'), $ = id => root.querySelector('#cs-'+id);
   const ko = boot.lang === 'ko' || (boot.lang === 'auto' && navigator.language.startsWith('ko'));
   const L = (en, kr) => ko ? kr : en;
-  const read = !!boot.snapshot;
+  const read = !!boot.snapshot;               // a pinned copy: never asks the Gateway again
+  const locked = () => read || !!data.readonly; // no buttons: a pinned copy, or a pool that is view only here
   const date = new Intl.DateTimeFormat(ko?'ko-KR':'en-GB',{month:'numeric',day:'numeric',weekday:'short'});
   const hour = new Intl.DateTimeFormat('en-GB',{hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
   const hm = t => t ? hour.format(t) : '—';
@@ -121,12 +122,14 @@
     empty:L('Exhausted','한도 소진'), unknown:L('No quota data','한도 미확인'), unverified:L('Login not verified','로그인 확인 필요'),
     changed:L('Account or setting changed. Check again.','계정이나 설정이 바뀌었어. 다시 확인해 줘.'),
     busy:L('A change is already in progress.','다른 전환이 진행 중이야.'),
-    unavailable:L('Could not verify usage. Check cs.','사용량 확인 실패. cs 상태를 확인해 줘.')
+    unavailable:L('Could not verify usage. Check cs.','사용량 확인 실패. cs 상태를 확인해 줘.'),
+    pool:L('Cannot read the file of the cs pool. Check the plugin setting "board" and the cs that writes it.','계정 풀 파일을 못 읽었어. 플러그인 설정 board와 그 파일을 쓰는 cs를 확인해 줘.')
   };
   const check = L('Check the plugin, widget grant and admin access.','플러그인, 위젯 권한과 관리자 접속을 확인해 줘.');
   // Without the plugin a terminal does the work; with it the plugin's background worker does.
   function upkeep(row) {
     if(read) return (data.auto&&!data.running)||row?.stale ? L('Keep cs running (cs keep) for fresh limits and automatic switching.','사용량 갱신과 자동 전환에는 실행 중인 cs가 필요해. 터미널에서 cs keep으로 유지할 수 있어.') : '';
+    if(data.pool&&!data.worker) return L('The cs that keeps this pool up to date has stopped. Start it again on that machine.','이 계정 풀을 갱신하는 cs가 멈췄어. 그 컴퓨터에서 cs를 다시 켜 줘.');
     if(!data.worker) return L('The background updates are not running. They restart by themselves; if this stays, check the Gateway log.','백그라운드 갱신이 멈춰 있어. 저절로 다시 시작해. 계속 이러면 게이트웨이 로그를 확인해 줘.');
     if(data.rows.length&&!row) return L('Checking whose login this is. This usually takes under a minute.','지금 로그인이 어느 계정인지 확인하는 중이야. 보통 1분 안에 끝나.');
     return row?.stale ? L('Usage is delayed. It is retried automatically.','사용량 조회가 늦어지고 있어. 자동으로 다시 시도해.') : '';
@@ -237,7 +240,7 @@
       add(brand,'span','small',data.rows.length+L(' seats','개'));
       const status=data.auto ? data.running ? '● '+on : L('Auto · inactive','자동 전환 대기') : off;
       const cls=data.auto ? data.running ? 'ok' : 'warn' : 'ghost';
-      if(read) add(top,'span','tag '+cls,status);
+      if(locked()) add(top,'span','tag '+cls,status);
       else {
         const sw=btn(top,cls,status,()=>ask(null));
         sw.id='cs-auto'; sw.setAttribute('aria-pressed',data.auto);
@@ -267,7 +270,7 @@
   }
   function drawList() {
     $('list').replaceChildren();
-    const listClass='seat'+(read?' read':'');
+    const listClass='seat'+(locked()?' read':'');
     const head=add($('list'),'div',listClass+' labels');
     const headings=[L('Account','계정'),week,'Fable',five,weeklyReset];
     headings.forEach((h,i)=>add(head,i?'span':'div','',h));
@@ -298,7 +301,7 @@
       const reset=add(line,'span','wide');
       add(reset,'span','slot eta',until(r.week?.reset));
       if(r.week?.reset) add(reset,'span','slot small',stamp(r.week.reset));
-      if(!read) {
+      if(!locked()) {
         if(current) add(line,'span','act','✓');
         else {
           const pick=btn(line,'act',L('Select','선택'),()=>ask(r));
@@ -327,15 +330,15 @@
     drawList();
     const hints=[];
     if(notice) hints.push(notice);
-    if(failed) hints.push(check);
+    if(failed && notice!==errors.pool) hints.push(check);
     if(!data.rows.length) hints.push(L('No seats. Run cs add.','저장된 계정이 없어. cs add로 등록해 줘.'));
     else if(!row) hints.push(errors.unverified+'.');
     if(!failed) hints.push(upkeep(row));
     $('alert').textContent=hints.filter(Boolean).join(' ');
-    $('asof').textContent=(read?L('Read-only snapshot','조회 전용'):L('Live · 30 s','30초마다 갱신'))+' · '+stamp(data.now)+' · '+date.resolvedOptions().timeZone+L(' · — not reported',' · — 정보 없음');
+    $('asof').textContent=(read?L('Read-only snapshot','조회 전용'):L('Live · 30 s','30초마다 갱신')+(data.readonly?L(' · view only',' · 보기 전용'):''))+' · '+stamp(data.now)+' · '+date.resolvedOptions().timeZone+L(' · — not reported',' · — 정보 없음');
   }
   function ask(target) {
-    if(read || busy || failed) return;
+    if(locked() || busy || failed) return;
     pending={version:data.version,confirmed:true,op:target?'select':data.auto?'auto-off':'auto-on'};
     if(target) pending.target=target.id;
     $('question').textContent=target?active().name+' → '+target.name:
@@ -372,10 +375,11 @@
       const next=req ? await window.openclaw.action.run('claude-switch.apply',req) :
         await window.openclaw.data.read('claude-switch.snapshot',{});
       if(next?.schema!==1) {
-        if(!req) throw Error();
-        failed=true; again=true;
-        notice=errors[next?.error]||L('Change not confirmed.','변경을 확인하지 못했어.');
+        failed=true;
+        if(req) {again=true;notice=errors[next?.error]||L('Change not confirmed.','변경을 확인하지 못했어.')}
+        else if(next?.error==='pool') notice=errors.pool; else throw Error();
       } else {
+        if(notice===errors.pool) notice='';
         data=next; failed=false;
         if(req) {
           notice=L('Applied.','적용했어.');
@@ -387,7 +391,7 @@
       if(req) {notice=L('Check the current state before trying again.','다시 시도하기 전에 현재 상태를 확인해 줘.');again=true}
     } finally {
       busy=false;
-      if(data) draw(); else $('alert').textContent=check;
+      if(data) draw(); else $('alert').textContent=notice===errors.pool ? notice : check;
       $('retry').disabled=false;
       if(again) setTimeout(()=>sync(),800);
     }

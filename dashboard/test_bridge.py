@@ -133,6 +133,42 @@ class Dashboard(unittest.TestCase):
             self.b.apply(self.req)
         self.assertIsNone(self.b.limit([95, '2000-01-01T00:00:00Z'], 1700000000)['left'])
 
+    def test_setup_tokens(self):
+        cs = self.cs
+        entry = {'kind': 'token', 'name': 'carol', 'savedAt': cs.now_ms(), 'lastUsageAt': cs.now_ms() - 20 * 60000,
+                 'claudeAiOauth': {'accessToken': 'sk-ant-oat01-secret', 'refreshToken': None, 'expiresAt': cs.now_ms() + 86400000,
+                                   'subscriptionType': 'max', 'rateLimitTier': 'default_claude_max_20x'},
+                 'lastUsage': {'weekly': [25, '2099-01-01T00:00:00Z'], 'session': [0, None], 'extra': False, 'scoped': []}}
+        cs.save_entry(entry)
+        s = self.b.snapshot()
+        row = next(r for r in s['rows'] if r['name'] == 'carol')
+        self.assertEqual((row['plan'], row['week']['left'], row['short']['left'], row['blocked'], row['stale']), ('Max 20x', 75, 100, None, False))
+        self.assertNotIn('sk-ant', json.dumps(s))
+        # An old probe is not good enough for a confirmed switch; a revoked token never is.
+        req = {'op': 'select', 'confirmed': True, 'version': s['version'], 'target': row['id']}
+        with patch.object(cs, 'probe', return_value=(200, dict(entry['lastUsage'], weekly=[100, '2099-01-01T00:00:00Z']))) as probe, \
+                self.assertRaisesRegex(self.b.Rejected, 'empty'):
+            self.b.apply(req)
+        probe.assert_called_once()
+        cs.save_entry(entry)
+        with patch.object(cs, 'probe', return_value=(200, entry['lastUsage'])):
+            self.assertEqual(self.b.apply(req)['live'], row['id'])
+        self.assertEqual(cs.read_live()[2]['accessToken'], 'sk-ant-oat01-secret')
+        entry['claudeAiOauth']['expiresAt'] = 1
+        cs.save_entry(entry)
+        self.assertEqual(next(r for r in self.b.snapshot()['rows'] if r['name'] == 'carol')['blocked'], 'expired')
+
+    def test_board_file(self):
+        self.b.publish()  # no CS_BOARD_FILE: nothing to do
+        path = self.dir / 'board.json'
+        with patch.object(self.cs, 'BOARD_FILE', str(path)):
+            self.b.publish()
+        wire = path.read_text()
+        self.assertEqual(json.loads(wire)['version'], self.before['version'])
+        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+        for secret in ('@', 'access-', 'refresh-', 'Secret Inc'):
+            self.assertNotIn(secret, wire)
+
     def test_dashboard_link(self):
         pin = load('pin')
         key = 'agent:demo:dashboard:12345678-0909-4444-bbbb-333333333333'

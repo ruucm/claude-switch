@@ -54,10 +54,17 @@ def verified_login(entries):
     return (matches[0] if len(matches) == 1 else None), oauth
 
 
+def sampled_every(e, live):
+    """Seconds between two samples of an account: a setup-token is probed less often than a login is looked up."""
+    if cs.is_token(e):
+        return cs.TOKEN_LIVE_EVERY if live else cs.TOKEN_IDLE_EVERY
+    return cs.LIVE_EVERY if live else cs.IDLE_EVERY
+
+
 def block_reason(e, u, row):
     if e.get('warn'):
         return 'unverified'
-    if e.get('dead'):
+    if e.get('dead') or cs.is_token(e) and not cs.token_fresh(e['claudeAiOauth'], 0):
         return 'expired'
     if u.get('extra'):
         return 'extra'
@@ -79,7 +86,7 @@ def state(entries, live):
         key = cs.ekey(e)
         ref = ident(key)
         u = cs.usage_of(e) or {}
-        row = limits(u, e.get('lastUsageAt'), now, cs.LIVE_EVERY if key == live else cs.IDLE_EVERY)
+        row = limits(u, e.get('lastUsageAt'), now, sampled_every(e, key == live))
         label = labels[key]
         if not re.fullmatch(r'[a-zA-Z0-9_.+-]{1,32}', label):
             label = 'user-' + ref[:6]
@@ -159,11 +166,11 @@ def apply(req):
             raise Rejected(row['blocked'])
         target = targets[0]
         # Recheck billing and quota on the idle target, not just the values drawn on the board.
-        result = cs.fetch_status(target, live, oauth, may_refresh=True)
+        result = cs.fetch_status(target, live, oauth, may_refresh=True, max_age=cs.TOKEN_LIVE_EVERY if cs.is_token(target) else None)
         if not result.get('usage'):
             raise Rejected('unavailable')
         reason = block_reason(target, result['usage'], limits(result['usage'], target.get('lastUsageAt'),
-                                                             time.time(), cs.IDLE_EVERY))
+                                                             time.time(), sampled_every(target, False)))
         if reason:
             raise Rejected(reason)
         if snapshot()['version'] != before['version'] or cs.read_live()[2] != oauth:
@@ -185,12 +192,22 @@ def apply(req):
         return after
 
 
+def publish(doc=None):
+    """Keep CS_BOARD_FILE up to date for a Gateway that runs as another user. Readable by every user of the machine."""
+    if cs.BOARD_FILE:
+        cs.write_json(cs.BOARD_FILE, doc or snapshot(), mode=0o644)
+
+
 if __name__ == '__main__':
     try:
         if sys.argv[1:] == ['snapshot']:
             out = snapshot()
         elif sys.argv[1:] == ['apply']:
             out = apply(json.load(sys.stdin))
+            try:
+                publish(out)  # or the dashboard would show the old state until the next regular write
+            except OSError:
+                pass
         else:
             raise Rejected('invalid')
     except Rejected as err:

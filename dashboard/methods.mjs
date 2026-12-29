@@ -1,8 +1,9 @@
 // Optional OpenClaw plugin: two dashboard methods and one background worker. No HTTP listener, no tools, no command input.
-// Everything that runs is a Python file whose hash was fixed when this version was built.
+// Everything that runs is a Python file whose hash was fixed when this version was built, or, for a pool that belongs to
+// another user, the one command an administrator put into the plugin's config.
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -30,7 +31,8 @@ function childEnv(extra) {
   const env = { ...extra };
   for (const k of ['HOME', 'USER', 'PATH', 'LANG', 'LC_ALL', 'TZ', 'CLAUDE_CONFIG_DIR', 'CS_VAULT_DIR',
                    'CS_INTERVAL', 'CS_IDLE_INTERVAL', 'CS_LIMIT_BACKOFF', 'CS_WEEK_RATIO', 'CS_AUTO_FLOOR', 'CS_AUTO_MIN',
-                   'CS_AUTO_COOLDOWN', 'CS_CRED_STORE', 'CS_OPENCLAW_BIN']) {
+                   'CS_AUTO_COOLDOWN', 'CS_TOKEN_INTERVAL', 'CS_TOKEN_IDLE_INTERVAL', 'CS_SHARE_CMD', 'CS_SHARE_TIMEOUT',
+                   'CS_CRED_STORE', 'CS_OPENCLAW_BIN']) {
     if (process.env[k]) env[k] = process.env[k];
   }
   return env;
@@ -47,9 +49,9 @@ function valid(p, write) {
   return ['auto-on', 'auto-off'].includes(p.op) && keys === 'confirmed,op,version';
 }
 
-function run(write, params, { bridge }) {
+function run(write, params, command) {
   return new Promise((resolve, reject) => {
-    const child = execFile('python3', ['-I', '-B', bridge, write ? 'apply' : 'snapshot'],
+    const child = execFile(command[0], command.slice(1),
       { env: childEnv({ CS_LOCK_WAIT: '3' }), maxBuffer: 128 * 1024, timeout: write ? 90000 : 10000 },
       (error, stdout) => {
         if (error) return reject(new Error('bridge failed'));
@@ -60,9 +62,28 @@ function run(write, params, { bridge }) {
   });
 }
 
+// Pool: this Gateway's user cannot (or should not) read the vault, for example because one pool serves several users. The
+// pool's own cs then keeps the dashboard's JSON in a file (CS_BOARD_FILE) and does all the sampling and switching.
+// config.board = that file · config.apply = the command for a confirmed change, without a shell; none = view only.
+const SIGN_OF_LIFE = 120000; // cs rewrites the file every 20 s
+
+export function poolOf(config) {
+  return config?.board ? { board: config.board, apply: config.apply?.length ? config.apply : null } : null;
+}
+
+function readBoard({ board, apply }) {
+  if (statSync(board).size > 128 * 1024) throw new Error('board file too large');
+  const doc = JSON.parse(readFileSync(board, 'utf8'));
+  if (doc?.schema !== 1 || !Array.isArray(doc.rows) || !Number.isFinite(doc.now)) throw new Error('not a board file');
+  const now = Date.now(), alive = Math.abs(now - doc.now) < SIGN_OF_LIFE;
+  const rows = alive ? doc.rows : doc.rows.map(row => ({ ...row, stale: true, blocked: row.blocked ?? 'stale' }));
+  return { ...doc, now, rows, running: alive && doc.running, worker: alive, pool: true, readonly: !apply };
+}
+
 // Keeps one `cs worker` running while the Gateway runs: it samples the limits and, if auto-switch is on, switches.
 // The Gateway starts and stops it, so no terminal has to stay open. → whether it is running
 export function registerWorker(api, expected, { retry = 5000, retryMax = 300000, settled = 60000, stopWait = 4000 } = {}) {
+  const pool = poolOf(api.pluginConfig);
   let child, timer, up = false, wait = retry;
 
   function again(ctx, reason) {
@@ -104,6 +125,7 @@ export function registerWorker(api, expected, { retry = 5000, retryMax = 300000,
   api.registerService({
     id: 'worker',
     start(ctx) {
+      if (pool) return ctx.logger.info(`cs pool: showing ${pool.board}${pool.apply ? '' : ' (view only)'}; its own cs samples and switches`);
       wait = retry;
       launch(ctx);
     },
@@ -126,6 +148,7 @@ export function registerWorker(api, expected, { retry = 5000, retryMax = 300000,
 }
 
 export function registerDashboard(api, expected, running = () => false) {
+  const pool = poolOf(api.pluginConfig);
   let writing = false;
   for (const write of [false, true]) {
     const method = write ? 'claude-switch.apply' : 'claude-switch.snapshot';
@@ -139,15 +162,24 @@ export function registerDashboard(api, expected, running = () => false) {
         return deny('Claude Switch requires an active administrator.');
       }
       if (!valid(params, write)) return deny('Invalid Claude Switch request.');
+      if (pool && !write) {
+        try { return respond(true, readBoard(pool)); } catch { return respond(true, { error: 'pool' }); }
+      }
+      if (pool && !pool.apply) return deny('This Claude Switch pool is view only.');
       if (write && writing) return respond(true, { error: 'busy' });
       ctx.assertHandlerCurrent?.();
       if (write) writing = true;
       let result;
-      try { result = await run(write, params, locate(expected, api.rootDir)); }
-      catch { return deny('Cannot run the local Claude Switch bridge. Check python3 and reinstall the plugin.'); }
+      try {
+        result = await run(write, params, pool ? pool.apply
+          : ['python3', '-I', '-B', locate(expected, api.rootDir).bridge, write ? 'apply' : 'snapshot']);
+      } catch {
+        return deny(pool ? 'The command for changes to this Claude Switch pool failed.'
+          : 'Cannot run the local Claude Switch bridge. Check python3 and reinstall the plugin.');
+      }
       finally { if (write) writing = false; }
       ctx.assertHandlerCurrent?.();
-      respond(true, result.schema === 1 ? { ...result, worker: running() } : result);
+      respond(true, result.schema !== 1 ? result : { ...result, ...(pool ? { worker: true, pool: true, readonly: false } : { worker: running() }) });
     }, { scope: write ? 'operator.write' : 'operator.read' });
   }
 }

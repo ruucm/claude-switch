@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for cs.py — run against a fake HOME and a fake API server (token rotation · single-use refresh tokens ·
-User-Agent check · per-token organizations · per-account reset times · usage call counting · 429 + Retry-After).
+User-Agent check · per-token organizations · per-account reset times · usage call counting · 429 + Retry-After ·
+setup-tokens answered on /v1/messages with rate-limit headers, 401 for unknown ones).
 The real login files are never touched.
 
   python3 -I test_cs.py                    # the platform's login store: the file on Linux, the keychain on macOS
@@ -21,6 +22,7 @@ import pwd
 import re
 import secrets
 import select
+import shlex
 import shutil
 import signal
 import struct
@@ -233,6 +235,22 @@ class State:
         self.usage_calls = {}  # (email, org) → number of usage lookups
         self.limited = {}  # (email, org) → Retry-After seconds — usage lookups answer 429
         self.token_delay = 0  # seconds between using up a refresh token and answering with the new one
+        # setup-tokens (cs add-token): token → Claude account id; two tokens of one account share its limits and reset times
+        self.tok = {}
+        self.tusage = {}     # account id → (5-hour used % or None = no 5-hour window running, weekly used %)
+        self.tresets = {}    # account id → (seconds until the 5-hour reset, seconds until the weekly reset), from t0
+        self.textra = set()  # account ids with extra usage on
+        self.tlimited = {}   # account id → Retry-After seconds — /v1/messages answers 429 without rate-limit headers
+        self.probes = {}     # token → number of /v1/messages requests
+        self.oauth_bearers = []   # every bearer token sent to /api/oauth/* (a setup-token must never be)
+        self.refresh_posts = []   # every refresh_token value posted to the token endpoint
+
+    def issue_token(self, acct):
+        tok = 'sk-ant-oat01-' + secrets.token_hex(20)
+        with self.lock:
+            self.tok[tok] = acct
+            self.issued.append(tok)
+        return tok
 
     def issue(self, email, org=None):
         who = (email, org or 'o-' + email)
@@ -285,6 +303,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._ua_ok():
             return
+        auth = self.headers.get('Authorization') or ''
+        if self.path.startswith('/api/oauth/') and auth.startswith('Bearer '):
+            with S.lock:
+                S.oauth_bearers.append(auth[7:])
         who = self._who()
         if self.path.startswith('/api/oauth/usage'):
             if not who:
@@ -315,9 +337,12 @@ class Handler(BaseHTTPRequestHandler):
         if not self._ua_ok():
             return
         body = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+        if self.path.startswith('/v1/messages'):
+            return self._messages(body)
         if self.path.startswith('/v1/oauth/token'):
             with S.lock:
                 S.refresh_calls += 1
+                S.refresh_posts.append(body.get('refresh_token'))
                 who = S.rt.pop(body.get('refresh_token'), None)  # single use
             if who is None:
                 return self._send(400, {'error': 'invalid_grant', 'error_description': 'Refresh token not found or invalid'})
@@ -328,6 +353,39 @@ class Handler(BaseHTTPRequestHandler):
                                     'account': {'email_address': who[0]},
                                     'organization': {'uuid': who[1], 'name': S.org_json(who)['name']}})
         self._send(404, {})
+
+    def _messages(self, body):
+        """/v1/messages for a setup-token: the account's limits in the unified rate-limit headers (also on a 429), 401 for an
+        unknown token. Only the probe cs sends is answered (one output token, the Claude Code system prompt, oauth beta)."""
+        auth = self.headers.get('Authorization') or ''
+        tok = auth[7:] if auth.startswith('Bearer ') else ''
+        with S.lock:
+            S.probes[tok] = S.probes.get(tok, 0) + 1
+            acct = S.tok.get(tok)
+        if acct is None:
+            return self._send(401, {'type': 'error', 'error': {'type': 'authentication_error', 'message': 'Invalid bearer token'}})
+        if (self.headers.get('anthropic-version') != '2023-06-01' or 'oauth-2025-04-20' not in (self.headers.get('anthropic-beta') or '')
+                or body.get('max_tokens') != 1 or 'Claude Code' not in str(body.get('system'))):
+            return self._send(400, {'type': 'error', 'error': {'type': 'invalid_request_error', 'message': 'unexpected request'}})
+        if acct in S.tlimited:
+            return self._send(429, {'type': 'error', 'error': {'type': 'rate_limit_error', 'message': 'slow down'}},
+                              headers={'Retry-After': str(S.tlimited[acct])})
+        ses, wk = S.tusage.get(acct) or (None, 20)
+        ses_in, wk_in = S.tresets.get(acct) or (2 * 3600, 4 * 86400)
+        pre = 'anthropic-ratelimit-unified-'
+        h = {pre + '7d-utilization': f'{wk / 100:.2f}', pre + '7d-reset': str(int(S.t0 + wk_in)),
+             pre + '7d-status': 'rejected' if wk >= 100 else 'allowed', pre + 'representative-claim': 'seven_day',
+             pre + 'overage-status': 'allowed' if acct in S.textra else 'rejected'}
+        if ses is not None:  # the 5-hour headers only come while that window runs
+            h.update({pre + '5h-utilization': f'{ses / 100:.2f}', pre + '5h-reset': str(int(S.t0 + ses_in)),
+                      pre + '5h-status': 'rejected' if ses >= 100 else 'allowed'})
+        out = wk >= 100 or (ses is not None and ses >= 100)
+        h[pre + 'status'] = 'rejected' if out else 'allowed'
+        if out:
+            return self._send(429, {'type': 'error', 'error': {'type': 'rate_limit_error', 'message': 'usage limit reached'}}, headers=h)
+        return self._send(200, {'id': 'msg_test', 'type': 'message', 'role': 'assistant', 'model': body.get('model'),
+                                'content': [{'type': 'text', 'text': 'Hi'}], 'stop_reason': 'max_tokens',
+                                'usage': {'input_tokens': 21, 'output_tokens': 1}}, headers=h)
 
 
 FAILS = []
@@ -1598,7 +1656,7 @@ sys.exit(m['rc'])
     check(gone(hung), 'the terminal goes away (SIGHUP) → the openclaw process is ended as well')
     check(not any(os.path.exists(x) for x in locks), 'no locks left')
 
-    print('S38 cs worker — no terminal: keeps usage fresh · runs auto-switch · shares lookups with a screen · leaves when its stdin closes')
+    print('S44 cs worker — no terminal: keeps usage fresh · runs auto-switch · shares lookups with a screen · leaves when its stdin closes')
 
     class Worker:
         """cs worker the way the OpenClaw plugin starts it: pipes instead of a terminal."""
@@ -1729,7 +1787,375 @@ sys.exit(m['rc'])
     due = wch.next_event()
     wch.schedule(jobs, due)
     check(jobs.got == [('fetch', None)] * 2 and due == 1000 + m.LIVE_EVERY, 'nothing stored yet → looks again once per interval, so a first login is found')
+    S.usage[A] = (5, 60, 62)
+    check(run('jay').returncode == 0 and live(home)['refreshToken'] == rt_jay(), 'back on jay')
     check(not any(os.path.exists(x) for x in locks), 'no locks left')
+
+    print('S38 cs add-token — token piped in · stored as a token account (600) · never echoed · one probe · plan · same Claude account '
+          'warned · a bad token refused · name checks · hidden prompt in a terminal')
+    S.t0 = time.time()
+    S.tusage = {'acct1': (30, 60), 'acct2': (None, 20)}  # acct2: no 5-hour window running
+    S.tresets = {'acct1': (2 * 3600, 2 * 86400), 'acct2': (3 * 3600, 4 * 86400)}
+    tok1, tok2, tok3 = S.issue_token('acct1'), S.issue_token('acct2'), S.issue_token('acct1')  # tok3: a second token of acct1
+    bad = 'sk-ant-oat01-' + secrets.token_hex(20)
+    S.issued.append(bad)
+
+    def trow(out, name):  # a table row by label (row() was reused for a string in S36)
+        return next((ln for ln in out.split('\n') if re.match(r'^[▶ ]\s+\d+\s+' + re.escape(name) + r'\s', ln)), '')
+
+    def tfile(name):
+        return os.path.join(acc_dir, f'token-{name}.json')
+
+    def run_in(text, *args, **extra):
+        p = subprocess.run([sys.executable, '-I', CS, *args], env=dict(env, **extra), input=text,
+                           capture_output=True, text=True, timeout=60)
+        outputs.append(p.stdout + p.stderr)
+        return p
+
+    p = run_in(tok1 + '\n', 'add-token', 't1')
+    print(p.stdout + p.stderr)
+    e1 = jload(tfile('t1')) if os.path.exists(tfile('t1')) else {}
+    o1 = e1.get('claudeAiOauth') or {}
+    check(p.returncode == 0 and '✓ stored t1 (Max 20x · token)' in p.stdout, 'cs add-token t1 → stored as Max 20x (the default plan)')
+    check(e1.get('kind') == 'token' and e1.get('name') == 't1' and 'email' not in e1 and o1.get('accessToken') == tok1
+          and 'refreshToken' in o1 and o1['refreshToken'] is None and o1.get('scopes') == ['user:inference']
+          and o1.get('subscriptionType') == 'max' and o1.get('rateLimitTier') == 'default_claude_max_20x'
+          and 359 * 86400000 < o1.get('expiresAt', 0) - time.time() * 1000 < 361 * 86400000,
+          'vault entry: kind token · name · the token with refreshToken null · user:inference · expires in 360 days')
+    check(oct(os.stat(tfile('t1')).st_mode & 0o777) == '0o600', 'token file is 600')
+    check(tok1 not in p.stdout + p.stderr, 'the token is not echoed')
+    check(S.probes.get(tok1) == 1 and 'weekly 40%' in p.stdout and '5-hour 70%' in p.stdout,
+          'one probe · its limits shown (weekly 40% · 5-hour 70% left)')
+    p = run_in(f'Your OAuth token (valid for 1 year):\n\n{tok2}\n\nStore this token securely.\n', 'add-token', 't2', 'Max 5x')
+    o2 = jload(tfile('t2'))['claudeAiOauth'] if os.path.exists(tfile('t2')) else {}
+    check(p.returncode == 0 and o2.get('accessToken') == tok2 and o2.get('rateLimitTier') == 'default_claude_max_5x'
+          and '✓ stored t2 (Max 5x · token)' in p.stdout, 'the token is taken out of the text around it · plan Max 5x')
+    check('probably the same Claude account' not in p.stdout, 'a token of another account → no warning')
+    p = run_in(tok3, 'add-token', 't3')
+    print(p.stdout + p.stderr)
+    check(p.returncode == 0 and re.search(r'weekly reset \(\w{3} \d\d:\d\d\) is the same as t1 — probably the same Claude account',
+                                          p.stdout) is not None,
+          'a second token of the same account → stored with a warning (same weekly reset as t1)')
+    n = len(os.listdir(acc_dir))
+    p = run_in(bad, 'add-token', 'bad')
+    check(p.returncode == 1 and 'not accepted (HTTP 401' in p.stderr and not os.path.exists(tfile('bad')) and len(os.listdir(acc_dir)) == n,
+          'an unknown token → 401 → refused, nothing stored')
+    for args, text, want, what in ((('add-token', 't9'), tok1, 'already stored as t1', 'the same token under another name'),
+                                    (('add-token', 'jay'), tok2, 'already the name of a stored login', 'the name of a login'),
+                                    (('add-token', '7'), tok2, 'cannot be an account name', 'a number as name'),
+                                    (('add-token', 'share'), tok2, 'is a cs command', 'a command word as name'),
+                                    (('add-token', 't5', 'Ultra'), tok2, 'unknown plan', 'an unknown plan'),
+                                    (('add-token', 't5'), 'hello world', 'no token found', 'input without a token'),
+                                    (('add-token',), tok2, 'usage: cs add-token', 'no name')):
+        p = run_in(text, *args)
+        check(p.returncode == 1 and want in p.stderr and len(os.listdir(acc_dir)) == n, f'{what} → refused ({want})')
+    t = Tui(tenv, args=('add-token', 'tp'))
+    tuis.append(t)
+    deadline = time.time() + 15
+    while time.time() < deadline and b'input is hidden' not in t.raw:
+        t.pump(0.1)
+    prompted = b'input is hidden' in t.raw
+    t.send(bad + '\r')
+    rc, raw = t.finish()
+    outputs.append(raw)
+    check(prompted and rc == 1 and bad not in raw and 'not accepted' in raw and len(os.listdir(acc_dir)) == n,
+          'in a terminal: a hidden prompt — the typed token is not echoed (and is checked: 401)')
+    tok4 = S.issue_token('acct3')
+    S.tlimited['acct3'] = 60  # its probe answers 429 without any limits
+    p = run_in(tok4, 'add-token', 't4')
+    check(p.returncode == 0 and '✓ stored t4' in p.stdout and 'lastUsage' not in jload(tfile('t4')),
+          'a token answered with a plain 429 is valid too — stored, without numbers')
+    del S.tlimited['acct3']
+    p = run('rm', '-y', 't4')
+    check(p.returncode == 0 and not os.path.exists(tfile('t4')), 'cs rm -y t4')
+
+    print('S39 token accounts in the table — limits from the probe headers · no per-model data · Left/Total · a fresh probe is reused')
+    before = dict(S.probes)
+    p = run('ls')
+    print(p.stdout)
+    r1, r2 = trow(p.stdout, 't1'), trow(p.stdout, 't2')
+    check(re.search(r't1\s+Max 20x · token\s+40%\s+in [12]d.*\s40 / 100\s+70%\s+\(\d\d:\d\d\)\s+-$', r1) is not None,
+          f't1: Max 20x · token · weekly 40% · 40/100 · 5-hour 70% with its reset · per-model column "-" ({r1.strip()})')
+    check(re.search(r't2\s+Max 5x · token\s+80%\s+in [34]d.*\s23 / 29\s+100%\s+-$', r2) is not None,
+          f't2: Max 5x · weekly 80% · 23/29 · 5-hour 100% (no window running) · "-" ({r2.strip()})')
+    check(' 40% ' in trow(p.stdout, 't3') and 'Fable weekly' in p.stdout, 't3 (the same account) shows the same numbers · the Fable column stays for the logins')
+    check(S.probes == before, 'the probes cs add-token made are reused — no new probe')
+    for name in ('t1', 't2', 't3'):
+        d = jload(tfile(name))
+        d['lastUsageAt'] -= 20 * 60000
+        json.dump(d, open(tfile(name), 'w'))
+    S.tusage['acct1'] = (35, 62)
+    S.textra.add('acct2')  # extra usage on: the probe says overage-status allowed
+    before = dict(S.probes)
+    p = run('ls')
+    check({k: S.probes.get(k, 0) - before.get(k, 0) for k in (tok1, tok2, tok3)} == {tok1: 1, tok2: 1, tok3: 1}
+          and ' 38% ' in trow(p.stdout, 't1'), 'probes older than CS_TOKEN_IDLE_INTERVAL → one new probe each (t1 now 38%)')
+    check('⚠ extra usage' in trow(p.stdout, 't2') and '⚠ extra usage' not in trow(p.stdout, 't1'),
+          'overage-status allowed → shown as extra usage (auto-switch never moves there by itself)')
+    S.textra.discard('acct2')
+    d = jload(tfile('t2'))
+    d['lastUsageAt'] -= 5 * 60000
+    json.dump(d, open(tfile('t2'), 'w'))
+    before = dict(S.probes)
+    p = run('ls')
+    check(S.probes == before and '(probed 5m ago)' in trow(p.stdout, 't2'), 'a 5-minute-old probe is reused and says how old it is')
+
+    print('S40 cs t1 — only claudeAiOauth is replaced · oauthAccount removed · backup first · recognised by its token · cs jay puts oauthAccount back')
+    bdir = os.path.join(home, '.claude-accounts', 'backup')
+    item = cred_read(home)
+    item['mcpOAuth'] = {'srv|1': {'accessToken': 'mcp-x'}}  # another key the CLI keeps in the same item
+    cred_write(home, item)
+    check(live(home)['refreshToken'] == rt_jay(), 'on jay')
+    p = run('t1')
+    print(p.stdout + p.stderr)
+    item = cred_read(home)
+    check(p.returncode == 0 and '✓ switched to t1' in p.stdout and 'weekly 38%' in p.stdout, 'switched to t1 · its last probe shown')
+    check(item['claudeAiOauth'] == jload(tfile('t1'))['claudeAiOauth'] and item['claudeAiOauth']['refreshToken'] is None
+          and item.get('mcpOAuth') == {'srv|1': {'accessToken': 'mcp-x'}}, 'the item holds the token (refreshToken null) · its other key kept')
+    cfg = jload(cfgp)
+    check('oauthAccount' not in cfg and cfg.get('numStartups') == 7 and 'projects' in cfg, '.claude.json: oauthAccount removed · other keys kept')
+    newest = sorted(os.listdir(bdir))[-1]
+    check(jload(os.path.join(bdir, newest))['credentials']['claudeAiOauth']['refreshToken'] == rt_jay(), 'the outgoing jay login was backed up first')
+    check(not any(os.path.exists(x) for x in locks), 'all locks released')
+    p = run('ls')
+    check(re.search(r'▶\s+\d+\s+t1\s', p.stdout) is not None and '▶ current login — every claude' in p.stdout,
+          '▶ = t1, recognised by its token (verified)')
+    p = run('t2')
+    check(p.returncode == 0 and live(home)['accessToken'] == tok2 and 'oauthAccount' not in jload(cfgp), 'cs t2 — token account to token account')
+    p = run('jay')
+    cfg = jload(cfgp)
+    check(p.returncode == 0 and live(home)['refreshToken'] == rt_jay() and (cfg.get('oauthAccount') or {}).get('emailAddress') == A
+          and cred_read(home).get('mcpOAuth') == {'srv|1': {'accessToken': 'mcp-x'}}, 'cs jay → jay\'s login · oauthAccount back · the other key kept')
+    check(jload(tfile('t2'))['claudeAiOauth']['accessToken'] == tok2, 'the token account is unchanged in the vault')
+
+    print('S41 token accounts are never refreshed or sent to /api/oauth/* · a revoked token shows as such · cs add-token replaces it')
+    d = jload(tfile('t1'))
+    d['claudeAiOauth']['expiresAt'] = int(time.time() * 1000) + 10 * 60000  # a normal login would be refreshed before the switch
+    json.dump(d, open(tfile('t1'), 'w'))
+    calls = S.refresh_calls
+    p = run('t1')
+    check(p.returncode == 0 and live(home)['accessToken'] == tok1 and S.refresh_calls == calls, 'cs t1 with expiresAt 10 minutes away → switched, no refresh')
+    p = run('ls')
+    check(p.returncode == 0 and S.refresh_calls == calls, 'cs ls while on t1 → no refresh')
+    with S.lock:
+        del S.tok[tok2]  # revoked
+    d = jload(tfile('t2'))
+    d['lastUsageAt'] -= 20 * 60000
+    json.dump(d, open(tfile('t2'), 'w'))
+    p = run('ls')
+    check('token expired or revoked' in trow(p.stdout, 't2') and jload(tfile('t2')).get('dead'), 't2 revoked → shown as such · marked in the vault')
+    p = run('t2')
+    check(p.returncode == 1 and 'expired or was revoked' in p.stderr and 'cs add-token t2' in p.stderr and live(home)['accessToken'] == tok1,
+          'cs t2 → refused · login unchanged')
+    with S.lock:
+        S.tok[tok2] = 'acct2'
+    p = run_in(tok2, 'add-token', 't2', 'Max 5x')
+    check(p.returncode == 0 and 'replaced the token of t2' in p.stdout and not jload(tfile('t2')).get('dead'), 'cs add-token t2 again → replaced · no longer marked')
+    S.tusage['acct2'] = (None, 100)  # t2's weekly limit used up — its probe answers 429, with the limits
+    d = jload(tfile('t2'))
+    d['lastUsageAt'] -= 20 * 60000
+    json.dump(d, open(tfile('t2'), 'w'))
+    p = run('ls')
+    check(re.search(r't2\s+Max 5x · token\s+0%\s', trow(p.stdout, 't2')) is not None and 'rate limited' not in trow(p.stdout, 't2'),
+          f'a token account at its limit (429 with the headers) is still a reading: 0% left ({trow(p.stdout, "t2").strip()})')
+    S.tusage['acct2'] = (None, 20)
+    d = jload(tfile('t2'))
+    d['lastUsageAt'] -= 20 * 60000
+    json.dump(d, open(tfile('t2'), 'w'))
+    toks = {tok1, tok2, tok3}
+    check(not toks & set(S.oauth_bearers) and S.oauth_bearers, f'no token account ever reached /api/oauth/* ({len(S.oauth_bearers)} calls, all by logins)')
+    check(all(S.refresh_posts), 'no refresh was ever tried without a refresh token')
+
+    print('S42 auto-switch between token accounts — leaves a draining one at the floor · moves back to the first in line · probes spaced '
+          'by CS_TOKEN_INTERVAL / CS_TOKEN_IDLE_INTERVAL · CS_SHARE_CMD runs after each move · cs rm of a token account')
+    p = run('rm', '-y', 't3')
+    check(p.returncode == 0 and 'removed t3 (setup-token · Max 20x)' in p.stdout and not os.path.exists(tfile('t3'))
+          and any(f.startswith('token-t3') for f in os.listdir(rm_dir)), 'cs rm -y t3 → its file moved to removed/')
+    p = run('rm', '-y', 't1')
+    check(p.returncode == 1 and 'login in use' in p.stderr and os.path.exists(tfile('t1')), 'cs rm t1 (in use) → refused')
+    hook_dir = os.path.join(home, 'hook')
+    os.makedirs(hook_dir)
+    hook, hook_mode, hook_log = (os.path.join(hook_dir, x) for x in ('share.py', 'mode.json', 'calls'))
+    with open(hook, 'w') as f:
+        f.write(f"""#!{sys.executable}
+import json, os, sys, time
+data = sys.stdin.read()
+m = json.load(open({hook_mode!r}))
+with open({hook_log!r}, 'a') as f:
+    f.write(json.dumps({{'account': os.environ.get('CS_SHARE_ACCOUNT'), 'args': sys.argv[1:], 'stdin': json.loads(data), 'pid': os.getpid()}}) + chr(10))
+time.sleep(m['sleep'])
+if m['rc']:
+    sys.stderr.write('keychain of lh-test is locked' + chr(10))
+sys.exit(m['rc'])
+""")
+    os.chmod(hook, 0o755)
+
+    def hook_says(rc=0, sleep=0):
+        with open(hook_mode, 'w') as f:
+            json.dump({'rc': rc, 'sleep': sleep}, f)
+
+    def hook_calls():
+        try:
+            with open(hook_log) as f:
+                return [json.loads(ln) for ln in f]
+        except FileNotFoundError:
+            return []
+
+    hook_says()
+    share_cmd = shlex.quote(hook) + ' --to lh-test'
+    S.extra.update({'o-' + A: True, OC: True})  # the logins bill extra usage — auto-switch only moves between the token accounts
+    S.tusage = {'acct1': (30, 60), 'acct2': (None, 20)}
+    p = run('auto', 'on')
+    xenv = dict(aenv, CS_TOKEN_INTERVAL='2', CS_TOKEN_IDLE_INTERVAL='6', CS_SHARE_CMD=share_cmd)
+    t = Tui(xenv)
+    tuis.append(t)
+    f = t.wait(lambda f: len(screen_rows(f)) == 5 and 'Auto-switch on — t1 is first in line' in f and '→ t2' in f, 20) or ''
+    print(f)
+    check(bool(f) and 'token accounts 2s / 6s' in f, 'header: t1 first in line · next is t2 (the logins bill extra usage) · token intervals')
+    with S.lock:
+        S.probes.clear()
+    t.idle(6.5)
+    pr = dict(S.probes)
+    check(2 <= pr.get(tok1, 0) <= 5 and pr.get(tok2, 0) <= 2,
+          f'the token in use is probed every 2s, the idle one every 6s ({pr.get(tok1, 0)} · {pr.get(tok2, 0)} probes in 6.5s)')
+    n_hook = len(hook_calls())
+    S.tusage['acct1'] = (99, 60)  # t1: 1% of the 5-hour window left
+    f = t.wait(lambda f: 'auto-switch: t1 → t2' in f and live_name(f) == 't2', 20) or ''
+    print(f)
+    check(bool(f) and live(home)['accessToken'] == tok2, 't1 at 1% → moved to t2')
+    check(any('t1 → t2 (t1 5-hour 1% left)' in ln for ln in auto_log()), 'log: t1 → t2 (t1 5-hour 1% left)')
+    calls = hook_calls()[n_hook:]
+    check(len(calls) == 1 and calls[0]['account'] == 't2' and calls[0]['stdin'] == {'claudeAiOauth': live(home)}
+          and 'CS_SHARE_CMD handed t2 to the other users' in f, 'CS_SHARE_CMD ran after the auto move — t2\'s login on stdin')
+    S.tusage['acct1'] = (10, 60)  # t1's 5-hour window refilled
+    f = t.wait(lambda f: 'auto-switch: t2 → t1' in f and live_name(f) == 't1', 25) or ''
+    print(f)
+    check(bool(f) and live(home)['accessToken'] == tok1, 't1 usable again → moved back (its weekly reset comes first)')
+    check(any(re.search(r't2 → t1 \(t1 first in line · weekly resets in [12]d', ln) for ln in auto_log()), 'log: t2 → t1 (t1 first in line …)')
+    calls = hook_calls()[n_hook:]
+    check(len(calls) == 2 and calls[1]['account'] == 't1' and calls[1]['stdin'] == {'claudeAiOauth': live(home)}, 'and CS_SHARE_CMD ran for t1')
+    with S.lock:
+        S.tlimited['acct2'] = 30  # t2's probes answer 429 without limits (Retry-After 30)
+    f = t.wait(lambda f: 'rate limited' in row_line(f, 't2'), 15) or ''
+    check(bool(f) and ' 80% ' in row_line(f, 't2'), 'a plain 429 for t2 → its last value stays, marked rate limited')
+    with S.lock:
+        S.probes.clear()
+    t.idle(4)
+    check(S.probes.get(tok2, 0) == 0 and S.probes.get(tok1, 0) >= 1, 'no probe of t2 during the back-off · t1 is still probed')
+    with S.lock:
+        del S.tlimited['acct2']
+    t.send('q')
+    rc, raw = t.finish()
+    outputs.append(raw)
+    check(rc == 0, 'quit')
+    p = run('auto', 'off')
+
+    print('S43 CS_SHARE_CMD — {"claudeAiOauth": …} of a token login only · CS_SHARE_ACCOUNT · a failure is shown and logged · '
+          'a hanging one is stopped · cs share')
+    senv = dict(env, CS_SHARE_CMD=share_cmd, CS_SHARE_TIMEOUT='2')
+
+    def srun(*args):
+        p = subprocess.run([sys.executable, '-I', CS, *args], env=senv, capture_output=True, text=True, timeout=60)
+        outputs.append(p.stdout + p.stderr)
+        return p
+
+    n0 = len(hook_calls())
+    p = srun('t2')
+    print(p.stdout + p.stderr)
+    calls = hook_calls()
+    check(p.returncode == 0 and 'CS_SHARE_CMD handed t2 to the other users' in p.stdout and len(calls) == n0 + 1
+          and calls[-1]['account'] == 't2' and calls[-1]['args'] == ['--to', 'lh-test'] and calls[-1]['stdin'] == {'claudeAiOauth': live(home)}
+          and live(home)['accessToken'] == tok2, 'cs t2 → the hook ran once: {"claudeAiOauth": <the login in use>} · CS_SHARE_ACCOUNT=t2 · its arguments')
+    p = srun('jay')
+    print(p.stdout + p.stderr)
+    check(p.returncode == 0 and live(home)['refreshToken'] == rt_jay() and len(hook_calls()) == n0 + 1
+          and 'CS_SHARE_CMD was not run' in p.stdout and 'the other users stay' in p.stdout, 'cs jay (a normal login) → the hook is not run · says the other users stay')
+    p = srun('share')
+    check(p.returncode == 1 and 'normal login' in p.stderr and len(hook_calls()) == n0 + 1, 'cs share on a normal login → refused, the hook is not run')
+    hook_says(rc=3)
+    p = srun('t1')
+    print(p.stdout + p.stderr)
+    check(p.returncode == 0 and live(home)['accessToken'] == tok1
+          and '⚠ CS_SHARE_CMD failed for t1 (exit 3: keychain of lh-test is locked) — the other users were not moved' in p.stdout,
+          'a failing hook → the switch stands · a warning with its last error line')
+    check('share hook failed for t1 (exit 3: keychain of lh-test is locked)' in (auto_log() or [''])[-1], 'and a line in auto-switch.log')
+    hook_says()
+    p = srun('share')
+    calls = hook_calls()
+    check(p.returncode == 0 and calls[-1]['account'] == 't1' and calls[-1]['stdin'] == {'claudeAiOauth': live(home)}, 'cs share → the hook runs again for t1')
+    hook_says(sleep=30)
+    t0 = time.time()
+    p = srun('share')
+    took = time.time() - t0
+    print(p.stdout + p.stderr)
+    check(p.returncode == 1 and 'no answer within 2s' in p.stdout and took < 15, f'a hanging hook is stopped after CS_SHARE_TIMEOUT ({took:.1f}s)')
+    check(gone(hook_calls()[-1]['pid']), 'and its process is gone')
+    hook_says()
+    p = run('share')
+    check(p.returncode == 1 and 'CS_SHARE_CMD is not set' in p.stderr, 'cs share without CS_SHARE_CMD → says so')
+    every = [x['stdin']['claudeAiOauth'] for x in hook_calls()]
+    check(len(every) >= 5 and all(o.get('refreshToken') is None and o.get('accessToken') in (tok1, tok2) for o in every),
+          f'all {len(every)} hook runs got a token login — never a refresh token')
+
+    print('S45 a pool of token accounts for another user\'s dashboard — CS_BOARD_FILE kept by the worker · no token in it · cs board apply '
+          'switches, runs CS_SHARE_CMD and updates the file at once')
+    S.t0 = time.time()
+    S.tlimited.clear()
+    S.textra.clear()
+    S.tusage = {'acct1': (30, 60), 'acct2': (None, 20)}
+    S.tresets = {'acct1': (2 * 3600, 2 * 86400), 'acct2': (3 * 3600, 4 * 86400)}
+    hook_says()
+    board = os.path.join(home, 'board.json')
+    penv = {'CS_BOARD_FILE': board, 'CS_SHARE_CMD': share_cmd, 'CS_SHARE_TIMEOUT': '5'}
+    run('auto', 'off')
+    p = srun('t1')
+    check(p.returncode == 0 and live(home)['accessToken'] == tok1, f'on t1 ({(p.stdout + p.stderr).strip().splitlines()[-1][:80]})')
+
+    def shown():
+        try:
+            return jload(board)
+        except (OSError, ValueError):
+            return {'rows': []}
+
+    def named(doc, key):
+        return next((r['name'] for r in doc['rows'] if r['id'] == doc.get(key)), None)
+
+    bg = Worker(**penv)
+    check(soon(lambda: named(shown(), 'live') == 't1' and all(r['week'] for r in shown()['rows'] if r['name'] in ('t1', 't2'))), 'the worker writes the file: t1 in use')
+    doc = shown()
+    raw = open(board).read()
+    row = next(r for r in doc['rows'] if r['name'] == 't2')
+    check(oct(os.stat(board).st_mode & 0o777) == '0o644' and not any(x in raw for x in S.issued) and '@' not in raw and 'sk-ant' not in raw,
+          'other users can read it (644) · no token, no email')
+    check(row['plan'].startswith('Max') and row['week']['left'] == 80 and row['stale'] is False and row['blocked'] is None, f't2 as probed: {row["plan"]} · 80% left')
+    first = doc['now']
+    check(soon(lambda: shown()['now'] > first, 30), 'rewritten while nothing changes (sign of life)')
+
+    def bapply(**req):
+        p = subprocess.run([sys.executable, '-I', CS, 'board', 'apply'], env=dict(aenv, **penv), input=json.dumps(req), capture_output=True, text=True, timeout=60)
+        outputs.append(p.stdout + p.stderr)
+        return json.loads(p.stdout)
+
+    calls = len(hook_calls())
+    doc = shown()
+    got = bapply(op='select', confirmed=True, version=doc['version'], target=row['id'])
+    check(named(got, 'live') == 't2' and live(home)['accessToken'] == tok2, 'cs board apply select → on t2')
+    check(len(hook_calls()) == calls + 1 and hook_calls()[-1]['account'] == 't2', 'and the other users were moved too (CS_SHARE_CMD)')
+    check(named(shown(), 'live') == 't2', 'the file shows it at once')
+    check(bapply(op='select', confirmed=True, version=doc['version'], target=row['id']) == {'error': 'changed'}, 'the same confirmation again → refused')
+    got = bapply(op='auto-on', confirmed=True, version=got['version'])
+    check(got['auto'] is True and soon(lambda: shown().get('running') is True), 'auto on → the worker takes it over, the file says so')
+    run('auto', 'off')
+    check(soon(lambda: shown().get('auto') is False, 5), 'cs auto off in a terminal → in the file within seconds')
+    rc, _ = bg.end(bg.p.stdin.close)
+    p = run('board', 'snapshot')
+    check(rc == 0 and json.loads(p.stdout)['schema'] == 1, 'cs board snapshot prints the same JSON')
+    p = run('board', 'rm')
+    check(p.returncode == 1 and 'usage: cs board' in p.stderr, 'nothing else')
+    bg = Worker(**dict(penv, CS_BOARD_FILE=os.path.join(home, 'missing', 'board.json')))
+    check(soon(lambda: bg.said('CS_BOARD_FILE could not be written')) and bg.p.poll() is None, 'a file that cannot be written is reported, the worker goes on')
+    bg.end(bg.p.stdin.close)
+    check(run('jay').returncode == 0, 'back on jay')
 
     print('S33 no token ever appears in the output')
     blob = '\n'.join(outputs)

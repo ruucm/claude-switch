@@ -8,7 +8,23 @@
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
-    "properties": {}
+    "properties": {
+      "board": {
+        "type": "string",
+        "pattern": "^/",
+        "description": "Pool of another user: the JSON file its cs keeps up to date (CS_BOARD_FILE). The plugin then runs no worker of its own."
+      },
+      "apply": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 16,
+        "items": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": "Pool only: command for a confirmed change, run without a shell, e.g. [\"/usr/bin/sudo\", \"-n\", \"-H\", \"-u\", \"ubuntu\", \"/home/ubuntu/.local/bin/cs\", \"board\", \"apply\"]. Leave it out for a view-only dashboard."
+      }
+    }
   },
   "dashboard": {
     "dataBindings": [
@@ -57,7 +73,7 @@
       }
     ]
   },
-  "version": "1.1.0",
+  "version": "1.2.0",
   "contracts": {
     "tools": []
   }
